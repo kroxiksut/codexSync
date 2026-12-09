@@ -453,9 +453,17 @@ def _scan_cached_jsonl(
             signature = _signature(info)
             stamp = _handle_change_stamp(raw, info)
             if stamp is not None and _file_id(info) is not None:
-                if isinstance(entry, dict) and entry.get("options") == context:
+                expected_physical = (
+                    entry.get("physical") if isinstance(entry, dict) and entry.get("options") == context else None
+                )
+                # When the length differs, parsing will compute the fingerprint
+                # anyway. Matching lengths still require hashing every byte.
+                if (
+                    isinstance(expected_physical, list) and len(expected_physical) == 2
+                    and expected_physical[1] == info.st_size
+                ):
                     physical = _PhysicalReader(raw).finish()
-                    if physical == entry.get("physical") and physical[1] == info.st_size:
+                    if physical == expected_physical:
                         cached = _cached_descriptor(
                             entry, path, root, state, machine, info, stamp, max_line_bytes,
                         )

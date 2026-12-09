@@ -107,6 +107,28 @@ class UnusableBranchTests(_Sides):
         self.assertNotEqual(before_by_id["a"], fresh_by_id["a"])
         self.assertEqual(before_by_id["b"], fresh_by_id["b"])
 
+    def test_an_appended_chat_is_hashed_once_since_its_cached_size_cannot_match(self) -> None:
+        from codexsync.session_catalog import SessionParseCache, _PhysicalReader
+
+        path = _session(self.local / "sessions" / "rollout-a.jsonl", "a", [{"r": 1}])
+        cache = SessionParseCache(self.root / "local-cache.json")
+        scan_sessions(self.local, parse_cache=cache)
+        with path.open("ab") as handle:
+            handle.write(b'{"r": 2}\n')
+
+        finish = _PhysicalReader.finish
+        hashed_sizes = []
+
+        def finish_and_count(reader):
+            fingerprint = finish(reader)
+            hashed_sizes.append(fingerprint[1])
+            return fingerprint
+
+        with mock.patch.object(_PhysicalReader, "finish", finish_and_count):
+            fresh = scan_sessions(self.local, parse_cache=cache)
+        self.assertEqual(fresh, scan_sessions(self.local))
+        self.assertEqual(hashed_sizes, [path.stat().st_size])
+
     def test_cache_reconstructs_archive_pages_and_duplicates_from_current_paths(self) -> None:
         from codexsync.session_catalog import SessionParseCache, _scan_jsonl
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
 import threading
@@ -116,7 +117,10 @@ class ParallelPreflightTests(unittest.TestCase):
         self.assertIn("worker broke", by_name["sync_rules"].details)
         self.assertEqual(by_name["config_compat"].status, "PASS")
         self.assertEqual(by_name["plugin_inventory"].status, "PASS")
-        self.assertEqual(len(report.checks), 24)
+        if os.name == "posix":
+            self.assertEqual(by_name["private_staging"].status, "WARN")
+            self.assertIn("paths.private_staging_dirs", by_name["private_staging"].details)
+        self.assertEqual(len(report.checks), 25 if os.name == "posix" else 24)
 
     def test_preflight_observes_once_and_does_not_change_any_file_or_mtime(self) -> None:
         scheduler = WorkScheduler(io_workers=4)
@@ -134,7 +138,7 @@ class ParallelPreflightTests(unittest.TestCase):
             .collect_preflight_observations,
         ) as collect:
             report = run_preflight(self.config, facts={}, scheduler=scheduler)
-        self.assertEqual(len(report.checks), 24)
+        self.assertEqual(len(report.checks), 25 if os.name == "posix" else 24)
         self.assertEqual(collect.call_count, 1)
         self.assertEqual(snapshot(), before)
 

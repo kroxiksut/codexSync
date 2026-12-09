@@ -111,6 +111,11 @@ class Screen(QWidget):
     def p(self, key: str, count: int, /, **params: object) -> str:
         return self.host.catalog.plural(key, count, **params)
 
+    def confirm_sync(self, title: str, body: str, action: str) -> bool:
+        if self.host.controller.sync_staging_notice_needed():
+            body += "\n\n" + self.t("check.detail.private_staging.unconfigured")
+        return self.host.confirm(title, body, action)
+
     def show_widget(self, widget: QWidget) -> None:
         """Scroll every area holding ``widget`` to it and give it the focus."""
         def go() -> None:

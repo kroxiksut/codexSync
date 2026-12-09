@@ -23,6 +23,7 @@ local_state_dir = "C:/Users/me/.codex"
 cloud_root_dir = "${workspace_root}/sync"
 backup_dir = "${workspace_root}/backups"
 temp_dir = "${workspace_root}/.tmp"
+private_staging_dirs = []
 ```
 
 - **`machine_id`** 唯一且长期不变。备份、快照、计划以及另一台机器上的映射规则都靠它
@@ -38,9 +39,16 @@ temp_dir = "${workspace_root}/.tmp"
   都不在实际使用的那个目录之内——否则在读写任何东西之前以退出码 4 停止。
 - **`cloud_root_dir`** 是状态在云文件夹中的镜像。
 - **`backup_dir`** 存放在替换任何东西之前所做的备份。
-- **`temp_dir`** 存放操作锁和变更日志，`restore` 也在这里解包快照。副本本身则在
-  它目标所在的文件夹里暂存和校验：原子替换只在同一个卷内有效，而 `.codex` 常常和
-  云文件夹不在同一个磁盘上。
+- **`temp_dir`** 存放操作锁和变更日志，`restore` 也在这里解包快照。
+- **`private_staging_dirs`** 在 macOS 和 Linux 上为设置和聊天同步启用安全的暂存文件清理。
+  在每个写入目标所在的文件系统上创建一个由你拥有、权限为 `0700` 的文件夹。
+  将这些文件夹放在共享工作目录和云客户端监视的所有目录之外，并在“设置 → 常规”中
+  填写路径。副本会先在这些目录中验证，再在同一文件系统上原子发布。
+  列表为空时仍可同步，写入前会显示警告。后台监视器启动时会记录一次警告，并在启用通知时
+  显示桌面通知。取消或出错后，暂存文件可能留在目标旁边。
+  崩溃后，`doctor` 可报告残留的私有暂存目录。如果设置同步在发布期间崩溃且未记录已做的更改，
+  系统会拒绝自动回滚。需要删除新发布的文件时也会拒绝自动回滚。请先检查受影响的目录，再继续。
+  恢复时的暂存方式保持原样。
 
 相对路径按 `workspace_root_dir` 解析；没有工作目录时，则按 `config.toml` 所在的文件夹
 解析。`cloud_root_dir`、`backup_dir`、`temp_dir` 和 `state.manifest_file` 不能互相

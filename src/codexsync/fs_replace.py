@@ -50,11 +50,16 @@ def replace_with_retry(
     target: Path | str,
     *,
     before_retry: Callable[[], None] | None = None,
+    src_dir_fd: int | None = None,
+    dst_dir_fd: int | None = None,
 ) -> None:
     """``os.replace(source, target)``, retried while the target is locked."""
     for attempt in range(REPLACE_ATTEMPTS):
         try:
-            os.replace(source, target)
+            if src_dir_fd is None and dst_dir_fd is None:
+                os.replace(source, target)
+            else:
+                os.replace(source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
             return
         except OSError as exc:
             if attempt == REPLACE_ATTEMPTS - 1 or not is_transient_lock(exc):

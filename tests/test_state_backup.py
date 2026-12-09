@@ -243,22 +243,42 @@ class StateBackupTests(unittest.TestCase):
 
     def test_a_file_that_changes_while_it_is_read_fails_the_copy(self) -> None:
         target = self.codex / "state_5.sqlite"
-        real_stat = Path.stat
-        seen = {"count": 0}
+        real_open = Path.open
+        change = b"changed"
 
-        def moving_stat(path: Path, *args, **kwargs):
-            info = real_stat(path, *args, **kwargs)
-            if Path(path) == target:
-                seen["count"] += 1
-                if seen["count"] >= 3:
-                    changed = mock.Mock(wraps=info)
-                    changed.st_size = info.st_size + 1
-                    return changed
-            return info
+        class ChangingReader:
+            def __init__(self, stream):
+                self.stream = stream
+                self.changed = False
 
-        with mock.patch.object(Path, "stat", moving_stat):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.stream.close()
+
+            def fileno(self):
+                return self.stream.fileno()
+
+            def read(self, size):
+                data = self.stream.read(size)
+                if data and not self.changed:
+                    self.changed = True
+                    with real_open(target, "ab") as writer:
+                        writer.write(change)
+                return data
+
+        def changing_open(path, *args, **kwargs):
+            stream = real_open(path, *args, **kwargs)
+            if Path(path) == target and args and args[0] == "rb":
+                return ChangingReader(stream)
+            return stream
+
+        with mock.patch.object(Path, "open", changing_open):
             with self.assertRaises(FailSafeError) as caught:
                 self._backup()
+        self.assertTrue(target.read_bytes().endswith(change))
+        self.assertEqual(caught.exception.code, "STATE_CHANGED_RETRY")
         self.assertIn("state_5.sqlite", str(caught.exception))
         self.assertEqual(list(self.copies.iterdir()), [])
 

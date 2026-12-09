@@ -97,7 +97,8 @@ class WatcherEndsBetweenRunsTests(_Config):
                 sleep=lambda s: None,
             )
         self.assertEqual(seen, ["wait ended"])
-        self.assertEqual(notes, [], "a stop is not a failure to report")
+        expected = ["notify.private_staging_unconfigured"] if os.name == "posix" else []
+        self.assertEqual(notes, expected, "the only possible notice is the one at startup")
 
     @unittest.skipIf(os.name == "nt", "Windows ends a windowless process with no signal")
     def test_a_sigterm_during_a_run_lets_the_run_finish(self) -> None:

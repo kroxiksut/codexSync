@@ -280,6 +280,13 @@ def parse_config_text(text: str, *, base_dir: Path, source: str = "<config text>
     if cloud_root_dir is None or backup_dir is None or temp_dir is None:
         raise ConfigError("paths.cloud_root_dir, paths.backup_dir and paths.temp_dir are required")
 
+    private_staging_dirs = []
+    staging_field = "paths.private_staging_dirs"
+    for value in _string_list(paths_raw, "private_staging_dirs", staging_field):
+        staging_dir = _to_path(value, staging_field, base_dir=base_dir, workspace_root=workspace_root_dir)
+        assert staging_dir is not None
+        private_staging_dirs.append(staging_dir)
+
     paths = PathsConfig(
         workspace_root_dir=workspace_root_dir,
         local_state_dir=_to_path(
@@ -292,6 +299,7 @@ def parse_config_text(text: str, *, base_dir: Path, source: str = "<config text>
         cloud_root_dir=cloud_root_dir,
         backup_dir=backup_dir,
         temp_dir=temp_dir,
+        private_staging_dirs=tuple(private_staging_dirs),
     )
 
     guardian_root = _to_path(
@@ -869,6 +877,18 @@ def _validate_config(cfg: AppConfig) -> None:
             raise ConfigError("logging.file must be outside paths.local_state_dir")
 
     _validate_owned_paths_apart(cfg)
+    if os.name == "posix":
+        protected = [(name, path) for name, path in external_roots(cfg)
+                     if name != "paths.private_staging_dirs"]
+        if cfg.paths.workspace_root_dir is not None:
+            protected.append(("paths.workspace_root_dir", cfg.paths.workspace_root_dir))
+        if cfg.paths.local_state_dir is not None:
+            protected.append(("paths.local_state_dir", cfg.paths.local_state_dir))
+        for root in cfg.paths.private_staging_dirs:
+            for name, path in protected:
+                if _paths_overlap(root, path.resolve()):
+                    raise ConfigError(f"paths.private_staging_dirs ({root}) must not overlap {name}")
+            protected.append(("another entry in paths.private_staging_dirs", root))
     _validate_include_roots(cfg.targets.include_roots, listed=cfg.targets.listed)
     _validate_scalar_ranges(cfg)
     _validate_guardian_root(cfg)
@@ -1040,6 +1060,10 @@ def _parse_path_mappings(raw: Any) -> list[PathMappingRule]:
     return result
 
 
+def sync_staging_notice_needed(cfg: AppConfig) -> bool:
+    return os.name == "posix" and not cfg.paths.private_staging_dirs
+
+
 def external_roots(cfg: AppConfig) -> list[tuple[str, Path]]:
     """Every folder or file codexSync writes that must never sit in or around `.codex`."""
     roots: list[tuple[str, Path]] = [
@@ -1057,6 +1081,8 @@ def external_roots(cfg: AppConfig) -> list[tuple[str, Path]]:
         roots.append(("handoff.root_dir", cfg.handoff.root_dir))
     if cfg.logging.file:
         roots.append(("logging.file", cfg.logging.file))
+    if os.name == "posix":
+        roots.extend(("paths.private_staging_dirs", root) for root in cfg.paths.private_staging_dirs)
     return roots
 
 

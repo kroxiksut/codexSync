@@ -45,21 +45,30 @@ _TRANSITIONS = {
     JournalState.FAILED: set(),
 }
 
+# An older reader refuses an unknown state instead of applying a snapshot-only
+# rollback to a private sync. Completed operations use the original values.
+_PRIVATE_WIRE_STATES = {
+    JournalState.COMMITTING: "PRIVATE_SYNC_COMMITTING",
+    JournalState.RECOVERY_REQUIRED: "PRIVATE_SYNC_RECOVERY_REQUIRED",
+}
+
 
 @dataclass(frozen=True, slots=True)
 class AppliedFile:
-    """Evidence for one completed sync action when its owner requests rollback."""
+    """Evidence for one completed sync action that may need rollback."""
 
     relative_path: str
     side: str
     existed: bool
     installed_sha256: str | None
     installed_identity: tuple[int, int, int, int] | None
+    installed_parent: tuple[int, int] | None = None
 
     @classmethod
     def read(cls, raw: dict) -> AppliedFile:
         path, side, existed = raw["relative_path"], raw["side"], raw["existed"]
         sha, identity = raw["installed_sha256"], raw["installed_identity"]
+        parent = raw.get("installed_parent")
         if (not isinstance(path, str) or not path or "\\" in path or ":" in path
                 or any(part in {"", ".", ".."} for part in path.split("/"))
                 or side not in {"cloud", "local"} or type(existed) is not bool):
@@ -71,7 +80,11 @@ class AppliedFile:
               or not isinstance(identity, list) or len(identity) != 4
               or any(type(n) is not int for n in identity)):
             raise ValueError("invalid installed file evidence")
-        return cls(path, side, existed, sha, tuple(identity) if identity is not None else None)
+        if parent is not None and (not isinstance(parent, list) or len(parent) != 2
+                                   or any(type(n) is not int for n in parent)):
+            raise ValueError("invalid installed directory evidence")
+        return cls(path, side, existed, sha, tuple(identity) if identity is not None else None,
+                   tuple(parent) if parent is not None else None)
 
 
 def rollback_roots_id(local: Path, cloud: Path) -> str:
@@ -120,11 +133,15 @@ class MutationJournal:
     failure_code: str | None = None
     failure_params: Mapping[str, object] | None = None
     failure_message: str | None = None
-    #: Present only on an explicitly requested rollback of an in-flight sync.
+    #: Present for an explicitly requested rollback or a private staged sync
+    #: that failed after entering the commit phase.
     #: Relative file names, side and fingerprints; file contents stay in the backup.
     rollback_files: tuple[AppliedFile, ...] | None = None
     rollback_roots: str | None = None
     superseding: str | None = None
+    #: A private staged sync can publish new files that are absent from its
+    #: backup. The backup alone cannot prove a rollback after interruption.
+    requires_rollback_receipt: bool = False
 
 
 def snapshot_belongs_to(name: str | None, machine_id: str | None) -> bool:
@@ -180,6 +197,7 @@ class JournalStore:
         machine_id: str | None = None,
         superseding: str | None = None,
         local_state_only: bool = False,
+        requires_rollback_receipt: bool = False,
     ) -> MutationJournal:
         """Open a journal for a new operation.
 
@@ -245,6 +263,7 @@ class JournalStore:
             origin,
             machine_id=normalize_machine_id(machine_id) if machine_id is not None else None,
             superseding=superseding,
+            requires_rollback_receipt=requires_rollback_receipt,
         )
         self.write(journal)
         return journal
@@ -299,7 +318,12 @@ class JournalStore:
         temp = self.root / f"{journal.operation_id}.{uuid4().hex}.tmp"
         try:
             with temp.open("x", encoding="utf-8", newline="\n") as handle:
-                json.dump({**asdict(journal), "state": journal.state.value}, handle, sort_keys=True)
+                payload = {**asdict(journal), "state": journal.state.value}
+                if journal.requires_rollback_receipt:
+                    payload["state"] = _PRIVATE_WIRE_STATES.get(journal.state, journal.state.value)
+                else:
+                    del payload["requires_rollback_receipt"]
+                json.dump(payload, handle, sort_keys=True)
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -336,10 +360,32 @@ class JournalStore:
         try:
             path = self.root / f"{operation_id}.json"
             raw = json.loads(path.read_text(encoding="utf-8"))
+            receipt_required = raw.get("requires_rollback_receipt", False)
+            if type(receipt_required) is not bool:
+                raise ValueError("invalid rollback receipt requirement")
+            wire_state = raw["state"]
+            state = next((state for state, alias in _PRIVATE_WIRE_STATES.items() if alias == wire_state), None)
+            if state is not None:
+                if not receipt_required or raw["family"] != "sync":
+                    raise ValueError("invalid private sync journal")
+            else:
+                state = JournalState(wire_state)
+                if receipt_required and state in _PRIVATE_WIRE_STATES:
+                    raise ValueError("invalid private sync journal state")
+            raw_files = raw.get("rollback_files")
+            if receipt_required and raw_files is not None and (
+                state is JournalState.COMMITTING or not isinstance(raw_files, list)
+            ):
+                raise ValueError("invalid private rollback receipt")
+            files = tuple(AppliedFile.read(row) for row in raw_files) if raw_files is not None else None
+            if receipt_required and files is not None and any(
+                file.installed_sha256 is not None and file.installed_parent is None for file in files
+            ):
+                raise ValueError("private rollback receipt is missing a destination directory")
             return MutationJournal(
                 operation_id=str(raw["operation_id"]),
                 family=str(raw["family"]),
-                state=JournalState(raw["state"]),
+                state=state,
                 created_at_utc=str(raw["created_at_utc"]),
                 plan_hash=str(raw["plan_hash"]),
                 action_count=int(raw["action_count"]),
@@ -352,10 +398,10 @@ class JournalStore:
                 failure_code=_lenient_str(raw.get("failure_code")),
                 failure_params=raw.get("failure_params") if isinstance(raw.get("failure_params"), dict) else None,
                 failure_message=_lenient_str(raw.get("failure_message")),
-                rollback_files=(tuple(AppliedFile.read(row) for row in raw["rollback_files"])
-                                if raw.get("rollback_files") is not None else None),
+                rollback_files=files,
                 superseding=_optional_str(raw.get("superseding")),
                 rollback_roots=_optional_str(raw.get("rollback_roots")),
+                requires_rollback_receipt=receipt_required,
             )
         except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise FailSafeError("Mutation journal is missing or invalid") from exc

@@ -35,9 +35,11 @@ from enum import Enum
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 from typing import Mapping
 import zipfile
 
@@ -68,7 +70,7 @@ from .restore import (
     read_backup_manifest_sides,
 )
 from .runtime import _hash_file, _is_plain_copy_candidate, _make_safety_gate, _require_mutation_compatible_config
-from .sync_engine import _identity
+from .sync_engine import _destination_parent, _identity, _sha256_reader
 from .safety_gate import OperationKind
 from .state_locator import locate_local_state_dir
 
@@ -404,6 +406,8 @@ def rollback_operation(
             store, journal, dry_run,
             "The operation never entered its commit phase, so no destination was replaced.",
         )
+    if _rollback_receipt_missing(journal):
+        raise FailSafeError(_MISSING_ROLLBACK_RECEIPT, code="ROLLBACK_RECEIPT_MISSING")
     refusal = _rollback_refusal(journal, cfg.paths.backup_dir, own=True)
     if refusal is not None:
         raise FailSafeError(f"Operation {journal.operation_id} cannot be rolled back: {refusal}")
@@ -472,6 +476,43 @@ _FILE_FAMILIES = frozenset({"sync", "restore"})
 _GLOBAL_STATE_FILE = ".codex-global-state.json"
 
 
+def _require_receipt_parent(path: Path, parent: Path, actual: tuple[int, int], expected: tuple[int, int]) -> None:
+    if parent != path.parent or actual != expected:
+        raise FailSafeError(
+            f"Destination directory for {path.name} moved after publication. "
+            "Locate the published file before closing this operation.",
+            code="ROLLBACK_DESTINATION_DIRECTORY_CHANGED",
+        )
+
+
+def _rollback_file_state(path: Path, installed_parent: tuple[int, int] | None):
+    if installed_parent is None:
+        identity = _identity(path)
+        current_hash = _hash_file(path) if identity is not None else None
+        if _identity(path) != identity:
+            raise FailSafeError("A rollback destination changed during verification", code="STATE_CHANGED_RETRY")
+        return identity, current_hash
+
+    with _destination_parent(path.parent) as (parent_fd, parent, chain):
+        _require_receipt_parent(path, parent, chain[-1], installed_parent)
+        identity = _identity(path.name, dir_fd=parent_fd)
+        current_hash = None
+        if identity is not None:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(path.name, flags, dir_fd=parent_fd), "rb") as reader:
+                info = os.fstat(reader.fileno())
+                opened = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+                if not stat.S_ISREG(info.st_mode) or opened != identity:
+                    raise FailSafeError("A rollback destination changed during verification", code="STATE_CHANGED_RETRY")
+                current_hash = _sha256_reader(reader)
+        if _identity(path.name, dir_fd=parent_fd) != identity:
+            raise FailSafeError("A rollback destination changed during verification", code="STATE_CHANGED_RETRY")
+        # A pinned directory might now be reachable by a different path.
+        with _destination_parent(path.parent, chain):
+            pass
+        return identity, current_hash
+
+
 def rollback_applied_files(cfg, journal, gate, *, target, dry_run) -> RecoveryOutcome:
     """Undo just the verified writes completed before an explicit stop.
 
@@ -503,6 +544,7 @@ def rollback_applied_files(cfg, journal, gate, *, target, dry_run) -> RecoveryOu
         restore = {}
         deletions = []
         seen = set()
+        receipt_parents: dict[Path, tuple[int, int]] = {}
         for file in files:
             rel, side = file.relative_path, file.side
             root = roots[side].resolve()
@@ -511,14 +553,13 @@ def rollback_applied_files(cfg, journal, gate, *, target, dry_run) -> RecoveryOu
                     or not _is_plain_copy_candidate(rel)):
                 raise FailSafeError("Unsafe or duplicate sync rollback destination")
             seen.add(path)
+            if file.installed_parent is not None:
+                receipt_parents[path] = file.installed_parent
             entry = entries.get(rel)
             if file.existed != (entry is not None) or (entry and entry[2] != side):
                 raise FailSafeError("The verified backup does not cover the changed file")
             before_hash = entry[0] if entry else None
-            identity = _identity(path)
-            current_hash = _hash_file(path) if identity is not None else None
-            if _identity(path) != identity:
-                raise FailSafeError("A rollback destination changed during verification", code="STATE_CHANGED_RETRY")
+            identity, current_hash = _rollback_file_state(path, file.installed_parent)
             if current_hash == before_hash:
                 continue  # a previous rollback attempt already restored it
             if current_hash != file.installed_sha256 or identity != file.installed_identity:
@@ -529,6 +570,8 @@ def rollback_applied_files(cfg, journal, gate, *, target, dry_run) -> RecoveryOu
             if entry:
                 restore[rel] = (side, root, before_hash, expected)
             else:
+                if file.installed_parent is not None:
+                    raise FailSafeError(_PUBLIC_FILE_ROLLBACK_UNSAFE, code="ROLLBACK_PUBLIC_FILE_DELETE_UNSAFE")
                 deletions.append(DeleteAction(path, rel, side, expected))
 
         plan, staging = SyncPlan(), None
@@ -538,6 +581,12 @@ def rollback_applied_files(cfg, journal, gate, *, target, dry_run) -> RecoveryOu
                 None, [], cfg.paths.temp_dir,
             )
         rollback = _FileRollback(plan, staging)
+
+        def recheck_parents() -> None:
+            for path, expected in receipt_parents.items():
+                with _destination_parent(path.parent) as (_, parent, chain):
+                    _require_receipt_parent(path, parent, chain[-1], expected)
+
         try:
             if plan.action_count != len(restore):
                 raise FailSafeError("Verified backup files disappeared before rollback")
@@ -556,7 +605,9 @@ def rollback_applied_files(cfg, journal, gate, *, target, dry_run) -> RecoveryOu
             for child in store.non_terminal():
                 if child.superseding == journal.operation_id and child.family == "restore" and owned_by(child, machine):
                     _close(store, child)
+            recheck_parents()
             restored = rollback.execute(cfg, gate, superseding=journal.operation_id)
+            recheck_parents()
             store.transition(journal, JournalState.FAILED, failure=OperationRolledBack(),
                              failure_code=OperationRolledBack.code)
             return RecoveryOutcome(journal.operation_id, journal.family, journal.state.value,
@@ -564,6 +615,21 @@ def rollback_applied_files(cfg, journal, gate, *, target, dry_run) -> RecoveryOu
                 f"Undid {restored} completed change(s).", snapshot_kept=snapshot is not None)
         finally:
             rollback.discard()
+
+
+_MISSING_ROLLBACK_RECEIPT = (
+    "The private staged sync was interrupted without a rollback receipt. Its backup does not identify "
+    "newly published files. Inspect the affected folders before using recover resume."
+)
+_PUBLIC_FILE_ROLLBACK_UNSAFE = (
+    "Rolling back this private staged sync would delete a newly published file. "
+    "A peer's replacement could arrive during deletion, so the rollback made no changes. "
+    "Inspect the new files before resuming the sync."
+)
+
+
+def _rollback_receipt_missing(journal: MutationJournal) -> bool:
+    return journal.requires_rollback_receipt and journal.rollback_files is None and journal.state not in _BEFORE_COMMIT
 
 
 def _rollback_refusal(journal: MutationJournal, backup_root: Path, *, own: bool) -> str | None:
@@ -580,10 +646,16 @@ def _rollback_refusal(journal: MutationJournal, backup_root: Path, *, own: bool)
         )
     if journal.backup_snapshot is None:
         return "no backup snapshot is recorded"
+    if journal.requires_rollback_receipt and journal.rollback_files and any(
+        not file.existed for file in journal.rollback_files
+    ):
+        return "automatic rollback would delete a newly published file"
     if journal.rollback_files is not None and not any(f.existed for f in journal.rollback_files):
         return None
     if journal.state in _BEFORE_COMMIT:
         return None
+    if _rollback_receipt_missing(journal):
+        return _MISSING_ROLLBACK_RECEIPT
     if journal.family == "sessions":
         # A transfer only ever fast-forwards a branch, and a branch it
         # displaced by a resolution is kept in a conflict bundle, so re-running

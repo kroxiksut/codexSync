@@ -78,6 +78,7 @@ TABS: tuple[tuple[str, tuple[Field, ...]], ...] = (
         Field("paths", "cloud_root_dir", "path", ""),
         Field("paths", "backup_dir", "path", ""),
         Field("paths", "temp_dir", "path", ""),
+        Field("paths", "private_staging_dirs", "lines", []),
     )),
     ("sync", (
         # First on the tab: it decides whether a chat started on the other

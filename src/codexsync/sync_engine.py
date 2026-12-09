@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import logging
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import time
 import uuid
 import hashlib
 from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import cache
 from typing import BinaryIO
@@ -31,11 +33,20 @@ LOG = logging.getLogger(__name__)
 STAGE_SUFFIX = ".codexsync.tmp"
 #: Staging directories `restore` (and older versions of this module) create.
 STAGE_DIR_PREFIXES = (".codexsync-stage-", ".codexsync-restore-")
+PRIVATE_STAGE_PREFIX = ".codexsync-private-stage-"
 _ORPHAN_STAGE_AGE_SECONDS = 3600.0
 #: ``(st_dev, st_ino, st_size, st_mtime_ns)`` of a destination: a replacement
 #: changes its file identity, a write in place the last two. ``None`` -- absent.
 _Identity = tuple[int, int, int, int] | None
 _StageStamp = tuple[int, int, int, int, int]
+_DirectoryChain = tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True)
+class _PrivateStageArea:
+    path: Path
+    descriptor: int
+    chain: _DirectoryChain
 
 
 @dataclass(slots=True)
@@ -43,6 +54,7 @@ class _StageReservation:
     # Set by the worker from the handle it created. Only the caller reads
     # this after the workers have joined.
     stamp: _StageStamp | None = None
+    private_area: _PrivateStageArea | None = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +66,7 @@ class _PreparedCopy:
     sha256: str
     content_sha256: str | None
     stage_stamp: _StageStamp
+    private_area: _PrivateStageArea | None
 
 
 def _stage_path(dst: Path, token: str) -> Path:
@@ -76,6 +89,86 @@ def _older_than(path: Path, seconds: float, now: float) -> bool:
     return (now - max(stat.st_ctime, stat.st_mtime)) > seconds
 
 
+def _require_private_directory(root: Path, info: os.stat_result) -> None:
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise FailSafeError(f"paths.private_staging_dirs entry {root} must be a directory you own with mode 0700")
+
+
+def private_staging_volumes(roots: tuple[Path, ...]) -> dict[int, Path]:
+    """Validate explicitly configured POSIX directories without creating them."""
+    volumes = {}
+    for root in roots:
+        try:
+            info = root.lstat()
+        except OSError as exc:
+            raise FailSafeError(f"Cannot use paths.private_staging_dirs entry {root}: {exc}") from exc
+        _require_private_directory(root, info)
+        if info.st_dev in volumes:
+            raise FailSafeError(f"paths.private_staging_dirs lists more than one directory on the volume of {root}")
+        volumes[info.st_dev] = root
+    return volumes
+
+
+@contextmanager
+def _destination_parent(path: Path, expected: _DirectoryChain = (), *, create: bool = False):
+    """Hold the last existing directory and verify the identities on the way."""
+    path = Path(os.path.abspath(path))
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        parent = Path(path.anchor)
+        directory = os.open(parent, flags)
+        stack.callback(os.close, directory)
+        info = os.fstat(directory)
+        identities = [(info.st_dev, info.st_ino)]
+        if expected and identities[0] != expected[0]:
+            raise FailSafeError(f"Destination root changed while preparing {path}", code="STATE_CHANGED_RETRY")
+        for depth, name in enumerate(path.parts[1:], 1):
+            candidate = parent / name
+            try:
+                try:
+                    child = os.open(name, flags, dir_fd=directory)
+                except FileNotFoundError:
+                    if depth < len(expected):
+                        raise
+                    if not create:
+                        break
+                    try:
+                        os.mkdir(name, dir_fd=directory)
+                    except FileExistsError:
+                        pass
+                    child = os.open(name, flags, dir_fd=directory)
+            except OSError as exc:
+                raise FailSafeError(
+                    f"Cannot verify destination directory {candidate}: {exc}", code="STATE_CHANGED_RETRY",
+                ) from exc
+            stack.callback(os.close, child)
+            info = os.fstat(child)
+            identity = (info.st_dev, info.st_ino)
+            if depth < len(expected) and identity != expected[depth]:
+                raise FailSafeError(f"Destination directory {candidate} changed", code="STATE_CHANGED_RETRY")
+            identities.append(identity)
+            directory, parent = child, candidate
+        yield directory, parent, tuple(identities)
+
+
+def _create_private_area(root: Path, device: int, operation: str) -> _PrivateStageArea:
+    with _destination_parent(root) as (root_fd, parent, chain):
+        if parent != root or chain[-1][0] != device:
+            raise FailSafeError(f"paths.private_staging_dirs entry {root} changed before staging")
+        _require_private_directory(root, os.fstat(root_fd))
+        name = f"{PRIVATE_STAGE_PREFIX}{operation}-{uuid.uuid4().hex}"
+        os.mkdir(name, mode=0o700, dir_fd=root_fd)
+        path = root / name
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+        try:
+            info = os.fstat(fd)
+            _require_private_directory(path, info)
+            return _PrivateStageArea(path, fd, (*chain, (info.st_dev, info.st_ino)))
+        except BaseException:
+            os.close(fd)
+            raise
+
+
 class SyncEngine:
     def __init__(
         self,
@@ -96,6 +189,7 @@ class SyncEngine:
         progress_events: ProgressLog | None = None,
         cancellation: CancellationToken | None = None,
         verify_destination_after_replace: bool = True,
+        private_staging_dirs: tuple[Path, ...] = (),
     ) -> None:
         self._backup_manager = backup_manager
         self._temp_dir = temp_dir
@@ -122,6 +216,8 @@ class SyncEngine:
         self._progress_events = progress_events
         self._cancellation = cancellation
         self._verify_destination_after_replace = verify_destination_after_replace
+        self._private_staging_dirs = private_staging_dirs if os.name == "posix" and scheduler is not None else ()
+        self._destination_chains: dict[Path, _DirectoryChain] = {}
         self.applied_files: list[AppliedFile] = []
         self._event_phase = "stage_chats"
         self._event_done = 0
@@ -135,6 +231,7 @@ class SyncEngine:
         self.applied_count = 0
         self.deleted_count = 0
         self._replacement_completed = False
+        self._replacement_parent: tuple[int, int] | None = None
 
     def execute(self, plan: SyncPlan, dry_run: bool = True) -> None:
         self._event_local = {id(action) for action in plan.to_local}
@@ -155,6 +252,7 @@ class SyncEngine:
         prepare: Callable[..., list[_PreparedCopy]] | None = None,
     ) -> None:
         actions = [*plan.to_local, *plan.to_cloud]
+        self._destination_chains.clear()
         self._checkpoint()
         deletions = list(plan.deletions)
         for action in actions:
@@ -182,6 +280,7 @@ class SyncEngine:
         stage_paths: list[Path] = []
         reservations: dict[Path, _StageReservation] = {}
         stage_dirs: dict[Path, _Identity] = {}
+        private_areas: dict[Path, _PrivateStageArea] = {}
         prepared: dict[int, _PreparedCopy] = {}
         try:
             # Stage and verify *every* payload before backing up or replacing
@@ -202,18 +301,40 @@ class SyncEngine:
             if self._scheduler is not None:
                 operation = self._stage_operation_id or uuid.uuid4().hex
                 inputs = []
+                private_roots: list[Path] = []
+                if self._private_staging_dirs and actions:
+                    volumes = private_staging_volumes(self._private_staging_dirs)
+                    for action in actions:
+                        self._checkpoint()
+                        with _destination_parent(action.dst.parent) as (_, parent, chain):
+                            root = volumes.get(chain[-1][0])
+                            if root is None:
+                                raise FailSafeError(
+                                    f"paths.private_staging_dirs has no directory on the filesystem of {parent}",
+                                )
+                            private_roots.append(root)
+                            self._destination_chains[action.dst] = chain
                 # Prepare the directories on the caller. Each worker opens
                 # its sibling exclusively and keeps that handle while writing.
                 for index, action in enumerate(actions, start=1):
                     self._checkpoint()
                     self._event_action = action
                     self.failure_item = {"phase": "stage_chats", "index": index, "relative_path": action.relative_path}
-                    self._ensure_stage_parent(action.dst.parent, stage_dirs)
-                    # Keep the existing short suffix on long Codex session names.
-                    path = _stage_path(action.dst, operation[:8] if action.codec is not None else operation)
+                    area = None
+                    if private_roots:
+                        root = private_roots[index - 1]
+                        if root not in private_areas:
+                            device = self._destination_chains[action.dst][-1][0]
+                            private_areas[root] = _create_private_area(root, device, operation)
+                        area = private_areas[root]
+                        path = area.path / f"{index}{STAGE_SUFFIX}"
+                    else:
+                        self._ensure_stage_parent(action.dst.parent, stage_dirs)
+                        # Keep the existing short suffix on long Codex session names.
+                        path = _stage_path(action.dst, operation[:8] if action.codec is not None else operation)
                     if path in reservations:
                         raise FileExistsError(path)
-                    reservations[path] = _StageReservation()
+                    reservations[path] = _StageReservation(private_area=area)
                     inputs.append((action, path, reservations[path]))
                 # Treat every payload as large: the shared budget bounds
                 # whole copy/hash jobs without a racy size classification.
@@ -289,6 +410,9 @@ class SyncEngine:
                 self._checkpoint()
                 self._event_action = action
                 self.failure_item = {"phase": "backup_chats", "index": index, "relative_path": action.relative_path}
+                if self._private_staging_dirs:
+                    with _destination_parent(action.dst.parent, self._destination_chains[action.dst]):
+                        pass
                 before = _require_planned_destination(
                     action.dst, action.relative_path, action.destination_precondition,
                 )
@@ -348,12 +472,16 @@ class SyncEngine:
                 if self._scheduler is None and self._before_replace_check is not None:
                     self._before_replace_check()
 
-                def unchanged(action: CopyAction = action) -> None:
+                def unchanged(parent_fd: int | None = None, action: CopyAction = action) -> None:
                     if id(action) in prepared:
                         self._require_prepared(prepared[id(action)])
                     expected = backed_up.get(id(action))
+                    if parent_fd is None:
+                        current = _identity(action.dst)
+                    else:
+                        current = _identity(action.dst.name, dir_fd=parent_fd)
                     if expected is None:
-                        if os.path.lexists(action.dst):
+                        if current is not None:
                             # A cloud client delivered a file after the backup
                             # phase: it has no backup, so overwriting it would
                             # lose it (CS-463).
@@ -361,7 +489,7 @@ class SyncEngine:
                                 f"{action.relative_path} appeared after the backup was taken; "
                                 "it was not overwritten; run the sync again", code="DESTINATION_APPEARED"
                             )
-                    elif _identity(action.dst) != expected:
+                    elif current != expected:
                         raise FailSafeError(
                             f"{action.relative_path} changed after the backup was taken; "
                             "it was not overwritten; run the sync again",
@@ -373,8 +501,15 @@ class SyncEngine:
                 if self._scheduler is None:
                     unchanged()
                 self._replacement_completed = False
+                self._replacement_parent = None
                 try:
-                    if self._scheduler is not None and self._verify_destination_after_replace:
+                    if self._private_staging_dirs:
+                        result = prepared[id(action)]
+                        self._replace_staged(
+                            action, staged_path, unchanged, result.sha256, result.private_area,
+                            destination_missing=id(action) not in backed_up,
+                        )
+                    elif self._scheduler is not None and self._verify_destination_after_replace:
                         self._replace_staged(action, staged_path, unchanged, prepared[id(action)].sha256)
                     else:
                         self._replace_staged(action, staged_path, unchanged)
@@ -386,11 +521,11 @@ class SyncEngine:
                         self._event_bytes += sizes.get(id(action), 0)
                     raise
                 finally:
-                    if self._replacement_completed and self._cancellation is not None:
+                    if self._replacement_completed and (self._cancellation is not None or self._private_staging_dirs):
                         result = prepared[id(action)]
                         self.applied_files.append(AppliedFile(
                             action.relative_path, "local" if id(action) in to_local else "cloud",
-                            id(action) in backed_up, result.sha256, result.stage_identity,
+                            id(action) in backed_up, result.sha256, result.stage_identity, self._replacement_parent,
                         ))
                 self.applied_count = index
                 self._report_phase("apply_chats", index, len(actions))
@@ -416,7 +551,7 @@ class SyncEngine:
                         _require_destination_streams(deletion.path, current)
                         self._remove_backed_up(deletion)
                 finally:
-                    if self._replacement_completed and self._cancellation is not None:
+                    if self._replacement_completed and (self._cancellation is not None or self._private_staging_dirs):
                         self.applied_files.append(AppliedFile(deletion.relative_path, deletion.side, True, None, None))
                 self.deleted_count = index
                 self._report(len(actions) + index, total)
@@ -431,14 +566,38 @@ class SyncEngine:
         finally:
             # map_prepare joins active workers before raising. Cleanup occurs
             # only here, on the caller, and only for identities we reserved.
+            unreclaimed: list[Path] = []
             for path, reservation in reservations.items():
                 try:
-                    if os.name == "nt" and reservation.stamp is not None:
+                    if reservation.stamp is None:
+                        continue
+                    if os.name == "nt":
                         _discard_windows_stage(path, reservation.stamp)
-                except OSError:
+                    elif reservation.private_area is not None:
+                        area = reservation.private_area
+                        with _destination_parent(area.path, area.chain):
+                            if _stage_stamp_at(path.name, dir_fd=area.descriptor) == reservation.stamp:
+                                os.unlink(path.name, dir_fd=area.descriptor)
+                    elif os.name == "posix" and os.path.lexists(path):
+                        unreclaimed.append(path)
+                except (FailSafeError, OSError):
                     # A cloud lock on cleanup must not hide the worker's
                     # failure or turn a completed replacement into a failure.
                     LOG.warning("could not remove owned staging file %s", path, exc_info=True)
+            if unreclaimed:
+                LOG.warning(
+                    "Left %d temporary file(s) in their destination folders on POSIX (first: %s). "
+                    "Configure paths.private_staging_dirs for safe cleanup after a stop or error.",
+                    len(unreclaimed), unreclaimed[0],
+                )
+            for area in private_areas.values():
+                try:
+                    with _destination_parent(area.path, area.chain):
+                        area.path.rmdir()
+                except (FailSafeError, OSError):
+                    LOG.warning("private staging directory retained at %s", area.path, exc_info=True)
+                finally:
+                    os.close(area.descriptor)
             # POSIX pathname unlink cannot be conditioned on the file we
             # proved. Keep unmatched stages rather than remove a replacement.
             for staged_path in stage_paths:
@@ -506,7 +665,14 @@ class SyncEngine:
             before = _identity(action.src)
             # Never open a pre-existing pathname for writing, even if an inode
             # number can be recycled between opens.
-            with path.open("xb+") as stage_file:
+            area = reservation.private_area
+            if area is None:
+                stage = path.open("xb+")
+            else:
+                with _destination_parent(area.path, area.chain):
+                    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW
+                    stage = os.fdopen(os.open(path.name, flags, 0o600, dir_fd=area.descriptor), "rb+")
+            with stage as stage_file:
                 if _stage_stamp(os.fstat(stage_file.fileno())) is None:
                     raise FailSafeError("Staging file identity is unavailable", code="STATE_CHANGED_RETRY")
                 try:
@@ -523,7 +689,7 @@ class SyncEngine:
             if before is None or _identity(action.src) != before:
                 raise FailSafeError("Source changed while preparing the mutation stage", code="STATE_CHANGED_RETRY")
             assert stamp is not None  # the reservation check refuses an unknown identity
-            return _PreparedCopy(action, path, before, stamp[:4], raw_sha256, content_sha256, stamp)
+            return _PreparedCopy(action, path, before, stamp[:4], raw_sha256, content_sha256, stamp, area)
         except Exception as exc:
             exc.staged_copy_action = action
             raise
@@ -539,10 +705,16 @@ class SyncEngine:
         # precondition model at commit: identity, size and mtime. No series of
         # reads can exclude an undetectable same-identity/size/mtime edit after
         # its final verification; stronger exclusion requires an OS lease.
+        area = prepared.private_area
+        if area is not None:
+            with _destination_parent(area.path, area.chain):
+                current = _stage_stamp_at(prepared.path.name, dir_fd=area.descriptor)
+        else:
+            current = _stage_stamp_at(prepared.path)
         if (
             prepared.source_identity is None
             or _identity(prepared.action.src) != prepared.source_identity
-            or _stage_stamp_at(prepared.path) != prepared.stage_stamp
+            or current != prepared.stage_stamp
         ):
             raise FailSafeError("Source or staging file changed before commit", code="STATE_CHANGED_RETRY")
 
@@ -617,14 +789,25 @@ class SyncEngine:
 
     def _replace_staged(
         self, action: CopyAction, staged: Path, unchanged: Callable[[], None] | None = None,
-        expected_hash: str | None = None,
+        expected_hash: str | None = None, private_area: _PrivateStageArea | None = None,
+        *, destination_missing: bool = False,
     ) -> None:
-        self._ensure_parent(action.dst)
+        if private_area is None:
+            self._ensure_parent(action.dst)
         if expected_hash is None and self._verify_destination_after_replace:
             expected_hash = _sha256_file(staged)
         try:
-            self._replace_with_retry(staged, action.dst, unchanged)
-        except OSError:
+            if private_area is not None:
+                self._replace_private_staged(staged, action.dst, private_area, unchanged, destination_missing)
+            else:
+                self._replace_with_retry(staged, action.dst, unchanged)
+        except OSError as exc:
+            if self._private_staging_dirs and exc.errno == errno.EXDEV:
+                raise FailSafeError(
+                    f"Atomic replacement of {action.relative_path} crossed a mount boundary. "
+                    f"Check paths.private_staging_dirs for {action.dst.parent}.",
+                    code="PRIVATE_STAGING_CROSS_MOUNT",
+                ) from exc
             if self._fail_on_unknown:
                 LOG.exception("atomic replace failed for staged file %s -> %s", staged, action.dst)
                 raise
@@ -636,6 +819,57 @@ class SyncEngine:
         self._replacement_completed = True
         if self._verify_destination_after_replace and _sha256_file(action.dst) != expected_hash:
             raise FailSafeError("Destination verification failed after atomic replace", code="DESTINATION_VERIFY_FAILED")
+
+    def _replace_private_staged(
+        self, staged: Path, dst: Path, area: _PrivateStageArea, unchanged: Callable | None,
+        destination_missing: bool,
+    ) -> None:
+        expected = self._destination_chains[dst]
+        with _destination_parent(dst.parent, expected) as (_, existing, observed):
+            create = existing != Path(os.path.abspath(dst.parent))
+            if create and self._before_replace_check is not None:
+                self._before_replace_check()
+        with _destination_parent(dst.parent, observed, create=create) as (parent_fd, _, pinned):
+            def recheck() -> None:
+                with _destination_parent(dst.parent, pinned):
+                    if unchanged is not None:
+                        unchanged(parent_fd)
+                if self._before_replace_check is not None:
+                    self._before_replace_check()
+                with _destination_parent(dst.parent, pinned):
+                    if unchanged is not None:
+                        unchanged(parent_fd)
+
+            recheck()
+            if destination_missing:
+                # linkat creates this name atomically and refuses a peer's
+                # later arrival, even after the last precondition check.
+                reserved = _stage_stamp_at(staged.name, dir_fd=area.descriptor)
+                try:
+                    os.link(staged.name, dst.name, src_dir_fd=area.descriptor,
+                            dst_dir_fd=parent_fd, follow_symlinks=False)
+                except FileExistsError as exc:
+                    raise FailSafeError(f"Destination {dst} appeared after backup", code="DESTINATION_APPEARED") from exc
+            else:
+                replace_with_retry(
+                    staged.name, dst.name, before_retry=recheck, src_dir_fd=area.descriptor, dst_dir_fd=parent_fd,
+                )
+            self._replacement_completed = True
+            self._replacement_parent = pinned[-1]
+            if destination_missing:
+                try:
+                    with _destination_parent(area.path, area.chain):
+                        linked = _stage_stamp_at(staged.name, dir_fd=area.descriptor)
+                        # The hard link changes ctime, but this is still the
+                        # same reserved inode with the same verified payload.
+                        if reserved is not None and linked is not None and linked[:4] == reserved[:4]:
+                            os.unlink(staged.name, dir_fd=area.descriptor)
+                except (FailSafeError, OSError):
+                    LOG.warning("published %s but retained its staging file %s", dst, staged, exc_info=True)
+            # A directory moved after the final check is still the directory
+            # the descriptor names. Report the changed path as a failed commit.
+            with _destination_parent(dst.parent, pinned):
+                pass
 
     def _replace_with_retry(
         self, staged: Path, dst: Path, unchanged: Callable[[], None] | None = None,
@@ -811,9 +1045,9 @@ class SyncEngine:
                 path.unlink(missing_ok=True)
 
 
-def _identity(path: Path) -> _Identity:
+def _identity(path: Path | str, *, dir_fd: int | None = None) -> _Identity:
     try:
-        info = os.lstat(path)
+        info = os.lstat(path) if dir_fd is None else os.lstat(path, dir_fd=dir_fd)
     except FileNotFoundError:
         return None
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
@@ -826,9 +1060,9 @@ def _stage_stamp(info: os.stat_result) -> _StageStamp | None:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, birth_or_change
 
 
-def _stage_stamp_at(path: Path) -> _StageStamp | None:
+def _stage_stamp_at(path: Path | str, *, dir_fd: int | None = None) -> _StageStamp | None:
     try:
-        return _stage_stamp(os.lstat(path))
+        return _stage_stamp(os.lstat(path) if dir_fd is None else os.lstat(path, dir_fd=dir_fd))
     except FileNotFoundError:
         return None
 

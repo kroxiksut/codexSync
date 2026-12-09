@@ -205,9 +205,10 @@ class TasksDialog(QDialog):
     def _fit_running_metadata(self) -> None:
         # On a narrow window, put the page and start time under the title so
         # they do not compete with progress or the operation's actions.
-        compact = self.running.width() < 720
+        compact = self.running.width() < 900
         self.running.setColumnHidden(PAGE_COLUMN, compact)
         self.running.setColumnHidden(STARTED_COLUMN, compact)
+        self.running.setColumnHidden(ELAPSED_COLUMN, compact)
         for row in range(self.running.rowCount()):
             title = self.running.item(row, 0).data(Qt.UserRole)
             if compact:
@@ -216,6 +217,7 @@ class TasksDialog(QDialog):
                     page=self.running.item(row, PAGE_COLUMN).text(),
                     started=self.running.item(row, STARTED_COLUMN).text(),
                 )
+                title += "\n" + self.running.item(row, ELAPSED_COLUMN).text()
             self._set(row, 0, title)
 
     def _load_items(self) -> None:

@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import lzma
+import errno
+import os
 from pathlib import Path
 import shutil
 from threading import Barrier, get_ident
@@ -32,6 +34,7 @@ from codexsync.jsonl_codec import (
     open_jsonl,
     with_codec,
 )
+from codexsync.mutation_journal import JournalState, JournalStore
 from codexsync.safety_gate import OperationKind, ProcessState, SafetyDecision
 from codexsync.semantic_transfer import (
     MIRROR_LAYOUT_ID,
@@ -232,6 +235,35 @@ class CompressedMirrorApplyTests(unittest.TestCase):
                 confirm_plan=plan.plan_id,
                 **kwargs,
             )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX private staging")
+    def test_session_cross_mount_publish_preserves_its_diagnostic(self) -> None:
+        config_path = self._config("xz")
+        private = self.root / "private-staging"
+        private.mkdir(mode=0o700)
+        config_path.write_text(config_path.read_text().replace(
+            "[paths]\n", f'[paths]\nprivate_staging_dirs = ["{private.as_posix()}"]\n',
+        ))
+        source = self._branch("s1", ["initial"])
+        original = source.read_bytes()
+        plan = self._scan(config_path)
+        real_link = os.link
+
+        def link(src, dst, **kwargs):
+            if dst == "s1.jsonl.xz" and kwargs.get("dst_dir_fd") is not None:
+                raise OSError(errno.EXDEV, "mount changed before publication")
+            return real_link(src, dst, **kwargs)
+
+        with patch.object(os, "link", link), self.assertRaises(FailSafeError) as raised:
+            self._apply(config_path, plan)
+        [journal] = JournalStore(self.root / ".tmp").non_terminal()
+        self.assertEqual(raised.exception.code, "PRIVATE_STAGING_CROSS_MOUNT")
+        self.assertEqual(journal.state, JournalState.RECOVERY_REQUIRED)
+        self.assertEqual(journal.failure_code, raised.exception.code)
+        self.assertIn("private_staging_dirs", journal.failure_message)
+        self.assertFalse((self.cloud_dir / "sessions" / "s1.jsonl.xz").exists())
+        self.assertEqual(source.read_bytes(), original)
+        self.assertFalse(list(private.iterdir()))
 
     def test_a_branch_lands_in_the_mirror_compressed_and_intact(self) -> None:
         config_path = self._config("xz")

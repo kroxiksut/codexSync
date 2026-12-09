@@ -295,7 +295,7 @@ class AutomationScreen(ConfigFormScreen):
         model = self.model
         if model.handoff_run_busy or self.shared_busy("full_sync"):
             return
-        if not self.host.confirm(
+        if not self.confirm_sync(
             self.t("automation.handoff.confirm.title"),
             self.t("automation.handoff.confirm.body"),
             self.t("automation.handoff.now"),

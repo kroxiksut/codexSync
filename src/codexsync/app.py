@@ -22,7 +22,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
-from .config import PATH_SUBSTITUTIONS, load_config, preview_path
+from .config import PATH_SUBSTITUTIONS, load_config, preview_path, sync_staging_notice_needed
 from .progress import PHASES, ProgressCallback, ProgressEventCallback, report as report_progress
 from .progress_log import ProgressLog, progress_log_dir
 from .task_items import TaskItem, filter_task_rows, load_latest_session_task, task_rows
@@ -311,7 +311,7 @@ from .handoff import (
     record_path,
     wanted_keys as handoff_wanted_keys,
 )
-from .notifications import Notifier
+from .notifications import Notifier, message as localized_message
 from .codex_closer import CloseOutcome, ask_codex_to_quit
 from .desktop_shortcut import ShortcutStatus, install_shortcut, remove_shortcut, shortcut_status
 from .version import PRODUCER_VERSION, __version__
@@ -2917,6 +2917,7 @@ def apply_session_transfer(
             progress_events=events,
             scheduler=scheduler,
             stage_operation_id=journal.operation_id,
+            private_staging_dirs=cfg.paths.private_staging_dirs,
             # Session transfer performs a stronger record-level read-back below.
             # Deferring that read avoids opening every cloud file twice in the
             # serial commit loop while the journal remains COMMITTING.
@@ -2987,6 +2988,8 @@ def apply_session_transfer(
                     "TRANSFER_READBACK_MISMATCH": "The written chat did not match the plan on read-back.",
                     "FILE_IO_ERROR": "The operating system could not complete a file operation.",
                     "PLAN_CHANGED": "The source no longer matches the plan.",
+                    "PRIVATE_STAGING_CROSS_MOUNT": "Atomic publication crossed a mount boundary. "
+                    "Check paths.private_staging_dirs before retrying the session transfer.",
                 }
                 code = code if code in messages else "SESSION_TRANSFER_FAILED"
                 current[0] = journals.transition(
@@ -3457,7 +3460,9 @@ def run_sync(
         ProgressLog(progress_log_dir(ctx.config.paths.temp_dir, ctx.local_dir), "sync", event_progress) as events,
     ):
         journals = JournalStore(ctx.config.paths.temp_dir)
-        roots_id = rollback_roots_id(ctx.local_dir, ctx.cloud_dir) if cancellation is not None else None
+        private_staging = (os.name == "posix" and bool(ctx.config.paths.private_staging_dirs)
+                           and bool(ctx.plan.to_local or ctx.plan.to_cloud))
+        roots_id = rollback_roots_id(ctx.local_dir, ctx.cloud_dir) if cancellation is not None or private_staging else None
         journal = journals.begin(
             "sync",
             _plan_hash(ctx.plan, cancellation=cancellation),
@@ -3466,6 +3471,7 @@ def run_sync(
             counts=sync_plan_counts(ctx.plan),
             origin=origin,
             machine_id=machine,
+            requires_rollback_receipt=private_staging,
         )
         current = [journal]
 
@@ -3501,6 +3507,7 @@ def run_sync(
                     stage_operation_id=journal.operation_id,
                     progress_events=events,
                     cancellation=cancellation,
+                    private_staging_dirs=ctx.config.paths.private_staging_dirs,
                 )
                 engine.execute(ctx.plan, dry_run=False)
             if current[0].state == JournalState.BACKED_UP:
@@ -3525,10 +3532,12 @@ def run_sync(
                 else JournalState.FAILED
             )
             events.recovery_required = failure == JournalState.RECOVERY_REQUIRED
-            if cancellation is not None and cancellation.finish() == CancellationState.ROLLING_BACK and events.recovery_required:
+            rolling_back = cancellation is not None and cancellation.finish() == CancellationState.ROLLING_BACK
+            if events.recovery_required and (rolling_back or private_staging):
                 current[0] = replace(current[0], rollback_files=tuple(engine.applied_files), rollback_roots=roots_id)
             try:
-                kwargs = {"failure_code": exc.code} if isinstance(exc, OperationCancelled) else {}
+                code = getattr(exc, "code", None)
+                kwargs = {"failure_code": code} if code in {"OPERATION_CANCELLED", "PRIVATE_STAGING_CROSS_MOUNT"} else {}
                 current[0] = journals.transition(current[0], failure, failure=exc, **kwargs)
             except Exception:
                 LOG.exception("Could not persist terminal mutation journal state")
@@ -4433,6 +4442,13 @@ def watch_handoff(
     machine = _handoff_machine(cfg)
     notify = notifier if notifier is not None else Notifier(enabled=bool(cfg.handoff.notify))
     sample = probe if probe is not None else (lambda: _codex_state(config_path))
+    if handoff is None and sync_staging_notice_needed(cfg):
+        key = "notify.private_staging_unconfigured"
+        LOG.warning("%s", localized_message(key))
+        try:
+            notify(key)
+        except Exception:
+            LOG.debug("could not show the private staging notice", exc_info=True)
 
     def stop_waiting(_late) -> None:
         if should_stop():

@@ -86,6 +86,7 @@ from ..app import (
     list_history,
     list_journals,
     load_config,
+    sync_staging_notice_needed,
     preview_full_sync,
     preview_path,
     progress_events_folder,
@@ -411,6 +412,13 @@ class Controller:
 
     def config_exists(self) -> bool:
         return self._config_path is not None and self._config_path.is_file()
+
+    def sync_staging_notice_needed(self) -> bool:
+        """Check the setting for a confirmation without reading Codex state."""
+        if os.name != "posix" or self._config_path is None:
+            return False
+        outcome = run(lambda: sync_staging_notice_needed(load_config(self._config_path)))
+        return outcome.value is True
 
     def about(self) -> BuildInfo:
         """What this build is. Reads no configuration and cannot fail.

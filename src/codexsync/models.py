@@ -16,6 +16,7 @@ class PathsConfig:
     cloud_root_dir: Path
     backup_dir: Path
     temp_dir: Path
+    private_staging_dirs: tuple[Path, ...] = ()
 
 
 @dataclass(slots=True)

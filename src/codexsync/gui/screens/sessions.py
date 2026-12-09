@@ -739,7 +739,7 @@ class SessionsScreen(Screen):
         body = self.t("sessions.confirm.body", count=len(plan.writable_items), plan_id=plan.plan_id)
         if decided:
             body += "\n\n" + self.p("sessions.confirm.decided", decided)
-        if not dry_run and not self.host.confirm(
+        if not dry_run and not self.confirm_sync(
             self.t("sessions.confirm.title"), body, self.t("sessions.apply"),
         ):
             return

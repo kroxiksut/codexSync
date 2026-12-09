@@ -24,6 +24,7 @@ local_state_dir = "C:/Users/me/.codex"
 cloud_root_dir = "${workspace_root}/sync"
 backup_dir = "${workspace_root}/backups"
 temp_dir = "${workspace_root}/.tmp"
+private_staging_dirs = []
 ```
 
 - **`machine_id`** is unique and permanent. Backups, snapshots, plans and mapping
@@ -44,9 +45,22 @@ temp_dir = "${workspace_root}/.tmp"
 - **`cloud_root_dir`** is the mirror of the state in the cloud folder.
 - **`backup_dir`** holds the backups taken before anything is replaced.
 - **`temp_dir`** holds the operation lock and the mutation journal, and is
-  where `restore` unpacks a snapshot. A copy itself is staged and verified in
-  the folder of its destination: an atomic replace only works within one volume,
-  and `.codex` is often on another drive than the cloud folder.
+  where `restore` unpacks a snapshot.
+- **`private_staging_dirs`** enables safe staging cleanup for settings and
+  session sync on macOS and Linux.
+  Create one directory you own with permissions `0700` on each filesystem you
+  write to. Keep these directories outside the shared workspace and any
+  folders your cloud client watches. Enter their paths in Settings → General.
+  Copies are verified there before atomic publication on the same filesystem.
+  An empty list keeps sync available and shows a warning before applying.
+  The watcher logs it once at startup and shows a desktop notification if
+  enabled. A stop or error can leave staging files
+  beside their destinations. After a crash, `doctor` can
+  report remaining private staging directories. Recovery uses the journal
+  and verified backups. If a settings sync crashes during publication without
+  recording its changes, automatic rollback refuses to proceed. It also
+  refuses if rollback would delete a newly published file. Inspect the
+  affected folders before resuming. Restore retains its existing staging behavior.
 
 A relative path is resolved against `workspace_root_dir`, or against the folder
 `config.toml` is in when there is no workspace. `cloud_root_dir`, `backup_dir`,

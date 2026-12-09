@@ -139,6 +139,9 @@ class FakeController(Controller):
     def config_exists(self) -> bool:
         return True
 
+    def sync_staging_notice_needed(self) -> bool:
+        return self._answer("sync_staging_notice_needed", Outcome(value=False)).value
+
     def config_info(self) -> Outcome:
         return Outcome(value=ConfigInfo("laptop", ("desktop", "laptop"), None, None, Path("C:/m"), Path("C:/b"), Path("C:/t"), Path("C:/p")))
 
@@ -1091,6 +1094,30 @@ class ProjectFilesTests(_WindowTestCase):
 
 
 class SyncTests(_WindowTestCase):
+    def test_apply_confirmations_show_the_private_staging_notice_before_start(self) -> None:
+        for action in ("synchronize", "decide", "handoff", "sessions"):
+            for needed in (False, True):
+                with self.subTest(action=action, needed=needed):
+                    controller = FakeController()
+                    controller.outcomes["sync_staging_notice_needed"] = Outcome(value=needed)
+                    controller.outcomes["handoff_now"] = Outcome(value=_full_sync_result())
+                    window, _ = self.make(language="ru", controller=controller)
+                    notice = window.catalog.text("check.detail.private_staging.unconfigured")
+                    if action == "synchronize":
+                        window.screen("sync").start_run(dry_run=False)
+                    elif action == "decide":
+                        window.screen("sync").decide("prefer_local")
+                    elif action == "handoff":
+                        window.screen("automation").run_handoff_now()
+                    else:
+                        screen = window.screen("sessions")
+                        screen.scan()
+                        screen.apply(dry_run=False)
+                    [confirmation] = self.confirmations
+                    self.assertEqual(confirmation[1].count(notice), int(needed))
+                    called = {name for name, *_ in controller.calls}
+                    self.assertIn("apply_sessions" if action == "sessions" else "handoff_now", called)
+
     def test_new_chats_kept_in_the_cloud_are_said_apart_from_the_rest(self) -> None:
         # CS-347: the part of "stayed in the cloud copy" that a setting changes.
         from codexsync.gui.screens.sync import full_sync_result
@@ -2424,6 +2451,50 @@ class TasksDialogTests(_WindowTestCase):
         row = self._texts(dialog.running)[0]
         self.assertIn("47 мин 16 с", row[4])
         self.assertEqual(row[3], "1 ч 1 мин 1 с")
+
+    def test_running_elapsed_stays_visible_when_the_dialog_resizes_and_ticks(self) -> None:
+        from codexsync.gui.jobs import JobBook
+        from codexsync.gui.screens.tasks import ELAPSED_COLUMN, PAGE_COLUMN, STARTED_COLUMN
+
+        window, _ = self.make("ru")
+        now = 0.0
+        window._jobs_book = book = JobBook(clock=lambda: now)
+        job = book.start("transfer", page="sync", kind="full_sync", apply=lambda *_: None,
+                         model=object(), cancellable=False)
+        title = window.job_title(job.kind, job.page)
+        now = 3661.0
+        window.show_tasks()
+        dialog = window._tasks_dialog
+        self.addCleanup(dialog.close)
+        table = dialog.running
+
+        for width, compact in ((1100, False), (800, True), (1100, False)):
+            with self.subTest(width=width, elapsed=now):
+                dialog.resize(width, 580)
+                for _ in range(4):
+                    self.pump()
+                elapsed = window.catalog.duration(int(now))
+                for column in (PAGE_COLUMN, STARTED_COLUMN, ELAPSED_COLUMN):
+                    self.assertEqual(table.isColumnHidden(column), compact)
+                title_cell = table.item(0, 0)
+                if compact:
+                    self.assertIn(elapsed, title_cell.text().splitlines())
+                    elapsed_cell = title_cell
+                else:
+                    self.assertEqual(title_cell.text(), title)
+                    elapsed_cell = table.item(0, ELAPSED_COLUMN)
+                    self.assertEqual(elapsed_cell.text(), elapsed)
+                elapsed_rect = table.visualItemRect(elapsed_cell)
+                self.assertTrue(elapsed_rect.isValid())
+                self.assertTrue(table.viewport().rect().contains(elapsed_rect))
+
+                if compact:
+                    now += 1
+                    window._activity_timer.timeout.emit()
+                    for _ in range(4):
+                        self.pump()
+                    self.assertIn(window.catalog.duration(int(now)), title_cell.text().splitlines())
+                    self.assertNotIn(elapsed, title_cell.text().splitlines())
 
     def test_a_finished_read_does_not_leave_its_button_on_another_task(self) -> None:
         window, _ = self.make()

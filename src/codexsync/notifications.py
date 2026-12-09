@@ -29,6 +29,11 @@ LOG = logging.getLogger(__name__)
 LOCALE_DIR = Path(__file__).resolve().parent / "gui" / "locale"
 DEFAULT_LANGUAGE = "en"
 
+_PRIVATE_STAGING_NOTICE = (
+    "Private staging folders are not configured. A stopped or failed sync can leave temporary files beside "
+    "their destinations. Set paths.private_staging_dirs to enable cleanup."
+)
+
 #: Used only when the language files are missing; `en.json` is the source.
 _FALLBACK: dict[str, str] = {
     "notify.title": "CodexSync",
@@ -42,6 +47,8 @@ _FALLBACK: dict[str, str] = {
     "notify.codex_open": "Codex was started before the handoff finished; nothing was loaded here.",
     "notify.working_elsewhere": "{machine} has been working since {since} and has not handed off. Close Codex there and wait for it to sync.",
     "notify.not_taken": "Work from {machine} ({since}) has not been loaded here. Close Codex and let CodexSync load it first.",
+    "notify.private_staging_unconfigured": _PRIVATE_STAGING_NOTICE,
+    "check.detail.private_staging.unconfigured": _PRIVATE_STAGING_NOTICE,
 }
 
 Runner = Callable[..., Any]
@@ -184,6 +191,6 @@ class Notifier:
 
 
 #: Every key a notification may use; the language files must hold each.
-NOTIFY_KEYS: tuple[str, ...] = tuple(_FALLBACK)
+NOTIFY_KEYS: tuple[str, ...] = tuple(key for key in _FALLBACK if key.startswith("notify."))
 
 __all__ = ["NOTIFY_KEYS", "Notifier", "message", "notify", "system_language"]

@@ -301,7 +301,7 @@ class SyncScreen(Screen):
     def start_run(self, *, dry_run: bool) -> None:
         if self.model.run_busy or self.shared_busy(*SHARED_RUNS):
             return
-        if not dry_run and not self.host.confirm(
+        if not dry_run and not self.confirm_sync(
             self.t("sync.confirm.title"),
             self.t("sync.confirm.body"),
             self.t("sync.apply"),
@@ -353,7 +353,7 @@ class SyncScreen(Screen):
         if self.model.run_busy or self.shared_busy(*SHARED_RUNS):
             return
         remember = self.remember.isChecked()
-        if not self.host.confirm(
+        if not self.confirm_sync(
             self.t("sync.decide.confirm.title"),
             self.t(f"sync.decide.confirm.{policy}")
             + ("\n\n" + self.t("sync.decide.confirm.remember") if remember else ""),

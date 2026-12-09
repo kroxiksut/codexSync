@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from contextlib import nullcontext
 import json
 import logging
+import os
 from pathlib import Path
 
 from .codex_compat import CHAT_LIST, CHATS, GLOBAL_STATE, REBUILD_STATUS, CompatPart, check_codex_compat
@@ -54,7 +55,7 @@ from .session_index import SESSION_INDEX_FILE
 from .sqlite_audit import PlacementStatus, audit_sqlite, read_backfill_state, read_thread_placements
 from .project_registry import PROVEN_PROJECT_REGISTRY, registry_note
 from .state_locator import locate_local_state_dir
-from .sync_engine import STAGE_DIR_PREFIXES
+from .sync_engine import PRIVATE_STAGE_PREFIX, STAGE_DIR_PREFIXES, private_staging_volumes
 from .work_scheduler import WorkScheduler
 
 LOG = logging.getLogger(__name__)
@@ -103,6 +104,7 @@ DETAIL_CODES = frozenset({
     "mutation_journal.unreadable_journal", "mutation_journal.not_read", "mutation_journal.pending",
     "mutation_journal.none",
     "orphan_temp_files.no_folder", "orphan_temp_files.found", "orphan_temp_files.none",
+    "private_staging.unconfigured", "private_staging.invalid", "private_staging.retained", "private_staging.configured",
 })
 
 
@@ -193,6 +195,8 @@ def run_preflight(
         checks.append(_check_path_available("cloud_root", cloud_dir))
     checks.append(_check_path_available("backup_dir", cfg.paths.backup_dir))
     checks.append(_check_path_available("temp_dir", cfg.paths.temp_dir))
+    if os.name == "posix":
+        checks.append(_check_private_staging(cfg.paths.private_staging_dirs))
 
     try:
         _ = load_manifest(
@@ -1079,6 +1083,38 @@ def _check_mutation_journals(temp_dir: Path) -> PreflightCheckResult:
             ),),
         )
     return PreflightCheckResult("mutation_journal", "PASS", "No unfinished mutation", (_part("mutation_journal.none"),))
+
+
+def _check_private_staging(roots: tuple[Path, ...]) -> PreflightCheckResult:
+    if not roots:
+        return PreflightCheckResult(
+            "private_staging", "WARN",
+            "paths.private_staging_dirs is empty. On POSIX, a stopped or failed sync can leave "
+            "temporary files in the destination folders.",
+            (_part("private_staging.unconfigured"),),
+        )
+    try:
+        private_staging_volumes(roots)
+        retained = [
+            str(entry) for root in roots for entry in root.iterdir()
+            if entry.name.startswith(PRIVATE_STAGE_PREFIX) and entry.is_dir() and not entry.is_symlink()
+        ]
+    except (FailSafeError, OSError) as exc:
+        return PreflightCheckResult(
+            "private_staging", "FAIL", str(exc), (_part("private_staging.invalid", error=str(exc)),),
+        )
+    if retained:
+        return PreflightCheckResult(
+            "private_staging", "WARN",
+            f"Private staging directories found: {len(retained)} "
+            f"from active or interrupted operations. First: {retained[0]}",
+            (_part("private_staging.retained", count=len(retained), path=retained[0]),),
+        )
+    return PreflightCheckResult(
+        "private_staging", "PASS",
+        "Configured staging directories are accessible. Their exclusion from cloud sync is set up by you.",
+        (_part("private_staging.configured"),),
+    )
 
 
 def _check_orphan_temp_files(temp_dir: Path) -> PreflightCheckResult:

@@ -7,6 +7,9 @@ advance (D-027 amends D-016, which forced `manual_abort` here).
 """
 from __future__ import annotations
 
+from contextlib import redirect_stderr
+from io import StringIO
+import os
 from pathlib import Path
 import shutil
 import unittest
@@ -18,6 +21,7 @@ from codexsync.exceptions import ConfigError
 from codexsync.cli import main
 from codexsync.config import load_config
 from codexsync.config_edit import create_config, set_value
+from codexsync.notifications import message
 
 SANDBOX = Path(__file__).resolve().parents[1] / "test-sandbox"
 
@@ -74,6 +78,43 @@ class UnattendedSyncTests(unittest.TestCase):
         with mock.patch("codexsync.cli.build_context"), mock.patch("codexsync.cli.run_sync") as run:
             main(["-c", str(self.config), "sync", "--scope", "settings", "--dry-run"])
         self.assertEqual(run.call_args.kwargs["origin"], "cli")
+
+    def test_apply_warns_once_before_write_only_without_private_staging(self) -> None:
+        original_config = self.config.read_text(encoding="utf-8")
+        private = self.root / "private-staging"
+        private.mkdir(mode=0o700)
+        notice = message("check.detail.private_staging.unconfigured", language="ru")
+        cases = (
+            (["sync", "--scope", "settings", "--apply"], "run_sync", True),
+            (["sync", "--scope", "full", "--apply"], "run_handoff", True),
+            (["handoff", "sync"], "run_handoff", True),
+            (["sessions", "apply", "--plan", str(self.root / "plan.json"), "--confirm-plan", "plan-id"],
+             "apply_session_transfer", True),
+            (["sync", "--scope", "settings", "--dry-run"], "run_sync", False),
+        )
+        for configured in (False, True):
+            text = set_value(original_config, "paths", "private_staging_dirs", [str(private)] if configured else [])
+            self.config.write_text(text, encoding="utf-8")
+            for args, runner, applies in cases:
+                with self.subTest(args=args, configured=configured):
+                    stderr = StringIO()
+                    expected = int(os.name == "posix" and not configured and applies)
+
+                    def observe_warning(*_args, **_kwargs):
+                        self.assertEqual(stderr.getvalue().count(notice), expected)
+                        return 0
+
+                    with (
+                        redirect_stderr(stderr),
+                        mock.patch("codexsync.notifications.system_language", return_value="ru"),
+                        mock.patch("codexsync.cli.close_codex_for_sync", return_value=False),
+                        mock.patch("codexsync.cli.build_context"),
+                        mock.patch("codexsync.cli._print_handoff_result"),
+                        mock.patch(f"codexsync.cli.{runner}", side_effect=observe_warning) as run,
+                    ):
+                        self.assertEqual(main(["-c", str(self.config), *args]), 0)
+                    run.assert_called_once()
+                    self.assertEqual(stderr.getvalue().count(notice), expected)
 
 
     # `[sync] scope = "full"` (the default, D-028): `sync` is the window's Synchronise.

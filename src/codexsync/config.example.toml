@@ -53,6 +53,10 @@ cloud_root_dir = "${workspace_root}/sync"
 backup_dir = "${workspace_root}/backups"
 # Temporary directory for atomic operations (tmp + rename)
 temp_dir = "${workspace_root}/.tmp"
+# POSIX only. List one existing directory you own (mode 0700) per destination
+# filesystem. Keep them outside the shared workspace and any folders watched
+# by your cloud client. When empty, a stop or error can leave staging files.
+private_staging_dirs = []
 
 [guardian]
 # Immutable Guardian snapshots. Must stay outside .codex, sync, backups and temp.

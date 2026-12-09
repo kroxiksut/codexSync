@@ -8,6 +8,7 @@ replaced where `app` calls it, and time is injected.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -856,6 +857,56 @@ class ContinuedOnBothMachinesTests(_Workspace):
 
 
 class WatchTests(_Workspace):
+    @unittest.skipUnless(os.name == "posix", "POSIX private staging")
+    def test_watcher_warns_once_before_polling_or_creating_sync_files(self) -> None:
+        config, local = self.machine("laptop")
+        states = iter([
+            ProcessState.STOPPED,  # Startup has no files to stage.
+            ProcessState.RUNNING, ProcessState.STOPPED,
+            ProcessState.RUNNING, ProcessState.STOPPED,
+        ])
+        observation = 0
+        notices = []
+        first = self.cloud / "skills/first.md"
+        second = self.cloud / "skills/second.md"
+        runtime = [
+            self.workspace / name for name in ("plans", "manifest.json", "backups", ".tmp")
+        ]
+
+        def probe():
+            nonlocal observation
+            observation += 1
+            state = next(states)
+            self.gate.state = state
+            if observation == 3:
+                self.write(local / "skills/first.md", "first")
+            elif observation == 5:
+                self.write(local / "skills/second.md", "second")
+            return state
+
+        def notify(key, **_values):
+            if key == "notify.private_staging_unconfigured":
+                notices.append((observation, [path.exists() for path in runtime]))
+
+        with self.assertLogs("codexsync.app", level="WARNING") as logs:
+            watch_handoff(config, probe=probe, notifier=notify, sleep=lambda _delay: None,
+                          should_stop=lambda: observation >= 5)
+        self.assertEqual(notices, [(0, [False] * len(runtime))])
+        self.assertEqual(sum("paths.private_staging_dirs" in row for row in logs.output), 1)
+        self.assertEqual(first.read_text(encoding="utf-8"), "first")
+        self.assertEqual(second.read_text(encoding="utf-8"), "second")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX private staging")
+    def test_watcher_warning_is_logged_when_desktop_notifications_are_off(self) -> None:
+        config, _ = self.machine("laptop", notify=False)
+        with (
+            self.assertLogs("codexsync.app", level="WARNING") as logs,
+            mock.patch("codexsync.notifications.notify") as desktop_notice,
+        ):
+            watch_handoff(config, probe=lambda: ProcessState.UNKNOWN, should_stop=lambda: True)
+        desktop_notice.assert_not_called()
+        self.assertEqual(sum("paths.private_staging_dirs" in row for row in logs.output), 1)
+
     def _watch(self, states: list[ProcessState], outcome=None):
         config, _ = self.machine("laptop")
         calls: list[str] = []

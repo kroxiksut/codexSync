@@ -99,7 +99,10 @@ from .app import (
 )
 from .chat_directory import Association, ChatDirectory, ChatEntry, search_chats
 from .chat_move import ChatMovePlan
-from .config import SYNC_SCOPES, _paths_overlap, codex_folder_holding, load_config, require_config_outside_codex
+from .config import (
+    SYNC_SCOPES, _paths_overlap, codex_folder_holding, load_config, require_config_outside_codex,
+    sync_staging_notice_needed,
+)
 from .config_locations import (
     ConfigChoice,
     choose_config_path,
@@ -115,6 +118,7 @@ from .logging_setup import configure_logging
 from .state_locator import locate_local_state_dir
 from .progress import ProgressEvent
 from .models import AppConfig, LoggingConfig
+from .notifications import message as localized_message
 from .recovery import resume_operation, rollback_operation
 from .app import _UNRESOLVED_TRANSFER_BLOCKS
 from .repair_plan import save_repair_plan
@@ -1305,19 +1309,26 @@ def _run_config_edit(args: argparse.Namespace, config_path: Path) -> int:
     return _print_config_change(change_path_mappings(config_path, remove=args.rule_id, dry_run=args.dry_run))
 
 
-def _run_full_sync(args: argparse.Namespace, config_path: Path) -> int:
+def _warn_about_sync_staging(cfg: AppConfig) -> None:
+    if sync_staging_notice_needed(cfg):
+        notice = localized_message("check.detail.private_staging.unconfigured")
+        print(notice, file=sys.stderr, flush=True)
+
+
+def _run_full_sync(args: argparse.Namespace, config_path: Path, cfg: AppConfig) -> int:
     """`sync` at `[sync] scope = "full"` (D-028): the window's Synchronise.
 
     Settings, chats and projects, as `handoff sync` carries them; a dry run
     builds every plan and writes nothing.
     """
-    dry_run = load_config(config_path).sync.dry_run_default
+    dry_run = cfg.sync.dry_run_default
     if args.dry_run:
         dry_run = True
     if args.apply:
         dry_run = False
     origin = "unattended" if args.unattended else "cli"
     if not dry_run:
+        _warn_about_sync_staging(cfg)
         with _sync_cancellation(allow_rollback=False) as cancellation:
             result = run_handoff(
                 config_path, origin=origin, conflict_policy=args.conflict_policy, direction=args.direction,
@@ -2881,6 +2892,8 @@ def main(argv: list[str] | None = None) -> int:
             return int(ExitCode.OK)
 
         if args.command == "sessions" and args.sessions_command == "apply":
+            if not args.dry_run:
+                _warn_about_sync_staging(load_config(config_path))
             written = apply_session_transfer(
                 config_path,
                 plan_path=Path(args.plan).expanduser().resolve(),
@@ -3094,6 +3107,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.handoff_command == "sync":
                 if args.wait_minutes is not None and args.wait_minutes < 0:
                     raise ConfigError("--wait-minutes must be 0 or more")
+                _warn_about_sync_staging(load_config(config_path))
                 with _sync_cancellation(allow_rollback=False) as cancellation:
                     result = run_handoff(
                         config_path,
@@ -3147,16 +3161,20 @@ def main(argv: list[str] | None = None) -> int:
             return int(ExitCode.OK)
 
         if args.command == "sync":
-            scope = args.scope or load_config(config_path).sync.scope
+            cfg = load_config(config_path) if args.scope is None else None
+            scope = args.scope if cfg is None else cfg.sync.scope
             if scope == "full":
-                return _run_full_sync(args, config_path)
+                return _run_full_sync(args, config_path, cfg or load_config(config_path))
             # Decided before the closer: `dry_run_default = false` writes without --apply (CS-459).
             if args.apply:
                 dry_run = False
             elif args.dry_run:
                 dry_run = True
             else:
-                dry_run = load_config(config_path).sync.dry_run_default
+                cfg = cfg or load_config(config_path)
+                dry_run = cfg.sync.dry_run_default
+            if not dry_run:
+                _warn_about_sync_staging(cfg or load_config(config_path))
             with _sync_cancellation() as cancellation:
                 # An unattended run never asks Codex to quit (CS-446, D-029).
                 if not dry_run and not args.unattended and close_codex_for_sync(config_path):
