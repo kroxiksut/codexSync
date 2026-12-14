@@ -14,8 +14,14 @@ def locate_local_state_dir(cfg: AppConfig) -> Path:
     fallback to CODEX_HOME or ~/.codex can land on a folder config validation
     never compared with the backup, temp, mirror, Guardian or copy folders.
     """
-    state_dir = detect_local_state_dir(cfg.paths.local_state_dir)
+    configured = cfg.paths.local_state_dir
+    if cfg.sync.require_sqlite_registry and configured and not configured.expanduser().is_dir():
+        raise ConfigError("sync.require_sqlite_registry: configured Codex folder is missing")
+    state_dir = detect_local_state_dir(configured)
     require_outside_state_dir(cfg, state_dir)
+    if cfg.sync.require_sqlite_registry:
+        if not (state_dir / ".codex-global-state.sqlite").is_file() or not (state_dir / "state_5.sqlite").is_file():
+            raise ConfigError("sync.require_sqlite_registry: missing .codex-global-state.sqlite or state_5.sqlite; no legacy fallback")
     return state_dir
 
 

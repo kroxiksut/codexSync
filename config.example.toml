@@ -26,6 +26,9 @@ dry_run_default = true
 # full = settings, chats and projects, the same as the window's Synchronise;
 # settings = only the files under targets.include_roots
 scope = "full"
+# Require both SQLite catalogues and a matching local desktop project list.
+# Leave false on older installations that use JSON only.
+require_sqlite_registry = false
 # A sync started while Codex (the ChatGPT app) is open: true asks Codex to quit
 # first, the way Windows closes an app for an update -- never forced; if it
 # does not quit, nothing is written. The handoff watcher never asks.
