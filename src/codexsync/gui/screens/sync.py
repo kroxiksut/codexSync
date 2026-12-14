@@ -484,7 +484,7 @@ class SyncScreen(Screen):
             self.result.setText("")
         elif run.ok and hasattr(run.value, "chats_to_codex"):
             self.result.setText(full_preview_text(self, run.value))
-            set_tone(self.result, "attention" if run.value.volatile or run.value.chats_to_decide else "ok", palette)
+            set_tone(self.result, "attention" if run.value.volatile or run.value.chats_to_decide or getattr(run.value, "project_review", ()) else "ok", palette)
         elif run.ok and hasattr(run.value, "sync_actions"):
             self.result.setText(full_sync_result(self, run.value))
             self.links.show(run.value)
@@ -492,6 +492,7 @@ class SyncScreen(Screen):
                 run.value.chats_codex_ignores
                 or getattr(run.value, "chats_codex_does_not_list", 0)
                 or run.value.project_files_behind or getattr(run.value, "steps_not_done", ())
+                or getattr(run.value, "project_review", ())
             )
             set_tone(self.result, "attention" if attention else "ok", palette)
         elif run.ok:
@@ -633,9 +634,14 @@ def full_sync_result(screen: Screen, result) -> str:
     return "\n".join([text, *full_sync_notes(screen, result)])
 
 
+def _registry_notes(screen, result):
+    details = getattr(result, "project_review", ())
+    return [screen.t("sync.note.registry"), *details] if details else []
+
+
 def full_sync_notes(screen: Screen, result) -> list[str]:
     """What a full sync left for a person, one sentence each; `ResultLinks` leads there."""
-    notes = []
+    notes = _registry_notes(screen, result)
     # Said every time: a choice nobody saw is still a choice (D-027).
     if getattr(result, "chats_decided_by_rule", 0):
         notes.append(screen.p("sync.note.decided_by_rule", result.chats_decided_by_rule))
@@ -810,9 +816,11 @@ def full_preview_text(screen: Screen, summary) -> str:
         screen.t("dry_run.full.waiting", machines=", ".join(summary.waiting_for)) if summary.waiting_for else "",
     ]
     text = f"{screen.t('dry_run.full.done')} {screen.join(parts)}"
+    if getattr(summary, "chats_only", False):
+        text += " " + screen.t("sync.note.chats_only")
     if summary.volatile:
         text += " " + screen.t("dry_run.full.volatile")
-    return text
+    return "\n".join([text, *_registry_notes(screen, summary)])
 
 
 def _result_tone(run) -> str | None:
