@@ -88,6 +88,9 @@ _NAME = re.compile(r"^codex-(?P<machine>.+)-(?P<stamp>\d{8}T\d{6}Z)\.zip$")
 VALUABLE: tuple[str, ...] = (
     "sessions",
     "archived_sessions",
+    ".codex-global-state.sqlite",
+    ".codex-global-state.sqlite-wal",
+    ".codex-global-state.sqlite-shm",
     ".codex-global-state.json",
     ".codex-global-state.json.bak",
     "session_index.jsonl",
@@ -149,7 +152,7 @@ class StateBackupResult:
 
 
 def _is_secret(relative: str) -> bool:
-    return any(part in SECRET_NAMES for part in relative.split("/"))
+    return any(part.casefold() in SECRET_NAMES for part in relative.split("/"))
 
 
 def _is_skipped(name: str) -> bool:
@@ -196,7 +199,7 @@ def _select_state_files(state_dir: Path) -> dict[str, tuple[Path, os.stat_result
             relative_base = base.relative_to(state_dir).as_posix()
             directories[:] = sorted(
                 item for item in directories
-                if item not in SECRET_NAMES and not is_link(base / item, _lstat(base / item))
+                if item.casefold() not in SECRET_NAMES and not is_link(base / item, _lstat(base / item))
             )
             for file_name in sorted(files):
                 relative = f"{relative_base}/{file_name}"
@@ -385,6 +388,33 @@ def _verify(path: Path, entries: Iterable[dict]) -> None:
                 raise FailSafeError(f"The copy of {entry['path']} does not read back as written")
 
 
+def _verify_native_copy(partial: Path, home: Path, strict: bool) -> None:
+    """Reopen only the archived database pair in an isolated local directory."""
+    from . import native_registry as native
+    import tempfile
+    import sqlite3
+
+    before = native.read(home, strict=strict)
+    try:
+        with tempfile.TemporaryDirectory(prefix="codexsync-verify-") as folder:
+            copy = Path(folder)
+            with zipfile.ZipFile(partial) as archive:
+                for name in (native.GLOBAL, "state_5.sqlite"):
+                    for suffix in ("", "-wal", "-shm"):
+                        member = name + suffix
+                        if member in archive.namelist():
+                            archive.extract(member, copy)
+            after = native.read(copy, strict=strict, host_root=home)
+            if before != after:
+                raise FailSafeError("Archived SQLite catalogues differ from their source")
+            for name in (native.GLOBAL, "state_5.sqlite"):
+                with native.reader(copy / name) as db:
+                    if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                        raise FailSafeError(f"SQLite integrity check failed for {name}")
+    except (OSError, sqlite3.Error, zipfile.BadZipFile) as exc:
+        raise FailSafeError(f"Cannot verify archived SQLite catalogues: {exc}") from exc
+
+
 def _prune(root: Path, machine: str, keep: int, *, current: str) -> tuple[str, ...]:
     own = [
         path for path in root.iterdir()
@@ -429,6 +459,12 @@ def create_state_backup(
     root = _require_root(cfg)
     # Proven clear of the folder actually read, not only of the configured one.
     state_dir = locate_local_state_dir(cfg)
+    from . import native_registry
+    if native_registry.active(state_dir):
+        from .config import _paths_overlap
+        workspace = cfg.paths.workspace_root_dir
+        if workspace and _paths_overlap(root.resolve(), workspace.resolve()):
+            raise ConfigError("SQLite backups must be local and outside the shared workspace")
     machine = _machine(cfg)
     waited = _wait_until_closed(
         gate, wait=wait, poll_seconds=poll_seconds, max_wait_seconds=max_wait_seconds,
@@ -473,6 +509,8 @@ def create_state_backup(
                 }
                 archive.writestr(ARCHIVE_MANIFEST, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
             _verify(partial, entries)
+            if native_registry.active(state_dir):
+                _verify_native_copy(partial, state_dir, cfg.sync.require_sqlite_registry)
             with partial.open("rb+") as handle:
                 os.fsync(handle.fileno())
 
@@ -486,7 +524,13 @@ def create_state_backup(
                 gate.require(OperationKind.STATE_BACKUP, final=True)
 
             check_before_commit()
-            replace_with_retry(partial, final, before_retry=check_before_commit)
+            try:
+                replace_with_retry(partial, final, before_retry=check_before_commit, exclusive=True)
+            except FileExistsError as exc:
+                raise FailSafeError(
+                    f"A copy named {name} arrived during backup. Nothing was replaced.",
+                    code="COPY_EXISTS", params={"name": name},
+                ) from exc
         except BaseException:
             partial.unlink(missing_ok=True)
             raise
