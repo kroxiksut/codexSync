@@ -22,6 +22,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
+from . import native_registry as native
+from .native_registry import board_at as read_project_board
 from .config import PATH_SUBSTITUTIONS, load_config, preview_path, sync_staging_notice_needed
 from .progress import PHASES, ProgressCallback, ProgressEventCallback, report as report_progress
 from .progress_log import ProgressLog, progress_log_dir
@@ -104,7 +106,6 @@ from .project_sync import (
     build_project_merge,
     project_root_rules,
     publication_from_state,
-    read_board as read_project_board,
     root_key,
     serialise_state,
     write_publication,
@@ -579,6 +580,7 @@ def build_context(
     *,
     scheduler: WorkScheduler | None = None,
     cancellation: CancellationToken | None = None,
+    preview_only: bool = False,
 ) -> AppContext:
     if cancellation is not None:
         cancellation.checkpoint()
@@ -592,7 +594,7 @@ def build_context(
         # volatile and must be rebuilt by a mutation command.
         plan_decision = safety_gate.check(OperationKind.PLAN)
         volatile = plan_decision.process_state is not ProcessState.STOPPED
-    if enforce_safety:
+    if enforce_safety and not preview_only:
         initialize_runtime_paths(cfg)
     local_dir, cloud_dir = locate_state_dirs(cfg)
     if not cfg.targets.include_roots:
@@ -663,6 +665,7 @@ def scan_repair_projects(
 ) -> RepairPlan:
     cfg = load_config(config_path)
     local_dir = locate_local_state_dir(cfg)
+    native.guard(local_dir)
     decision = _make_safety_gate(cfg).check(OperationKind.REPAIR_SCAN)
     volatile = decision.process_state is not ProcessState.STOPPED
     observation = _observe_global_state(cfg, config_path, local_dir)
@@ -719,6 +722,7 @@ def apply_repair_projects(
     gate = _make_safety_gate(cfg)
     gate.require(OperationKind.REPAIR_APPLY)
     local_dir = locate_local_state_dir(cfg)
+    native.guard(local_dir)
     source = local_dir / ".codex-global-state.json"
     original = _read_live_state(source, config_path)
     if hashlib.sha256(original).hexdigest() != plan.global_state_sha256:
@@ -829,6 +833,7 @@ def commit_global_state(
     The file is this machine's alone, so another machine's open journal does
     not block it (``local_state_only``); this machine's own still does.
     """
+    native.guard(state_root)
     _ensure_dir(cfg.paths.backup_dir, "paths.backup_dir")
     _ensure_dir(cfg.paths.temp_dir, "paths.temp_dir")
     machine = cfg.identity.machine_id or platform.node()
@@ -1012,13 +1017,21 @@ def scan_chats(
     cfg = load_config(config_path)
     local_dir = locate_local_state_dir(cfg)
     decision = _make_safety_gate(cfg).check(OperationKind.SESSION_SCAN)
-    observation = _observe_global_state(cfg, config_path, local_dir)
+    payload = (json.dumps(native.read(local_dir, strict=cfg.sync.require_sqlite_registry).state()).encode() if native.active(local_dir)
+               else _observe_global_state(cfg, config_path, local_dir).payload)
+    rules = path_rules(cfg)
+    if native.active(local_dir) and not source_machine and not target_machine:
+        machine = _handoff_machine(cfg)
+        # A foreign cwd can be derived only if the other machine is unique.
+        peers = {r.source_machine for r in rules if r.target_machine == machine}
+        if len(peers) == 1:
+            source_machine, target_machine = peers.pop(), machine
     return build_chat_directory(
         local_dir,
-        observation.payload,
+        payload,
         max_line_bytes=cfg.semantic.max_jsonl_line_bytes,
         volatile=decision.process_state is not ProcessState.STOPPED,
-        rules=path_rules(cfg),
+        rules=rules,
         source_machine=source_machine,
         target_machine=target_machine,
         progress=progress,
@@ -1045,6 +1058,7 @@ def move_chats(
     """
     cfg = load_config(config_path)
     local_dir = locate_local_state_dir(cfg)
+    native.guard(local_dir)
     gate = _make_safety_gate(cfg)
     applying = confirm_plan is not None
     if applying:
@@ -1116,6 +1130,22 @@ class ProjectSyncResult:
     written: int = 0
     #: Whether this machine's own publication was (re)written.
     published: bool = False
+    native_notes: tuple = ()
+    native_counts: tuple = ()
+    missing_roots: tuple[str, ...] = ()
+
+    @property
+    def review(self) -> tuple[str, ...]:
+        if not self.native_counts:
+            return ()
+        projects = tuple(
+            f"{code} | {item.peer_machine} | {item.name} | {item.peer_project_id}"
+            for item in self.plan.items for code in item.codes
+        )
+        missing = tuple(f"MISSING_FOLDER | {folder}" for folder in self.missing_roots)
+        return missing + projects + tuple(
+            f"{status} | {peer} | {name} | {tid}" for peer, tid, name, status in self.native_notes
+        )
 
 
 class ProjectsNotCarried(FailSafeError):
@@ -1137,7 +1167,9 @@ def _coordination_dir(cfg: AppConfig) -> Path:
 
 
 def projects_root(cfg: AppConfig) -> Path:
-    return _coordination_dir(cfg) / "projects"
+    return _coordination_dir(cfg) / (
+        native.DIRECTORY if native.active(locate_local_state_dir(cfg)) else "projects"
+    )
 
 
 def places_root(cfg: AppConfig) -> Path:
@@ -1164,7 +1196,7 @@ def path_rules(cfg: AppConfig) -> list[PathMappingRule]:
     rules.extend(learned_rules(places, machine))
     try:
         source = locate_local_state_dir(cfg) / ".codex-global-state.json"
-        state = json.loads(source.read_bytes().decode("utf-8-sig"))
+        state = native.state_for(source, strict=cfg.sync.require_sqlite_registry)
     except (ConfigError, OSError, UnicodeError, ValueError):
         return rules
     if isinstance(state, dict):
@@ -1256,6 +1288,54 @@ def sync_projects(
     board = read_project_board(root)
     for name, reason in sorted(board.unreadable.items()):
         LOG.warning("project list %s is not believed: %s", name, reason)
+    if native.active(local_dir):
+        if root.name != native.DIRECTORY:
+            raise FailSafeError("Registry changed while scanning")
+        view = native.read(local_dir, strict=cfg.sync.require_sqlite_registry, publishing=True)
+        plan, notes = native.preview(view, board, machine, _root_mapper(cfg, machine))
+        if not planned_here and applying and plan.plan_id != confirm_plan:
+            raise ConfigError("Changed SQLite registry; preview the project plan again")
+        published = False
+        if applying and not dry_run:
+            _ensure_dir(cfg.paths.temp_dir, "paths.temp_dir")
+            with OperationLock(cfg.paths.temp_dir, state_root=local_dir, machine_id=machine, family="project-sync"):
+                latest = native.read(local_dir, strict=cfg.sync.require_sqlite_registry, publishing=True)
+                current = read_project_board(root)
+                check, _ = native.preview(latest, current, machine, _root_mapper(cfg, machine))
+                if check.plan_id != plan.plan_id:
+                    raise FailSafeError("Registry changed before publication")
+
+                def before_commit():
+                    if native.read(local_dir, strict=cfg.sync.require_sqlite_registry, publishing=True) != latest:
+                        raise FailSafeError("SQLite catalogue changed before publication")
+                    if cfg.sync.require_sqlite_registry:
+                        # Record the debt before publishing even a binding-only change.
+                        # A crash just after installation leaves a complete revision
+                        # and the next full sync must still announce its fingerprint.
+                        marker = _handoff_owed_marker(cfg, machine)
+                        marker.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            with marker.open("x", encoding="utf-8") as journal:
+                                journal.write(files_now_utc() + "\n")
+                                journal.flush()
+                                os.fsync(journal.fileno())
+                        except FileExistsError:
+                            if marker.is_symlink() or not marker.is_file():
+                                raise FailSafeError("Invalid pending handoff marker")
+                    gate.require(OperationKind.PROJECT_SYNC, final=True)
+
+                published = native.publish(root, machine, latest, current, before_commit)
+        if notes:
+            LOG.warning("SQLite: %d project bindings need review. Run projects sync for details.", len(notes))
+        return ProjectSyncResult(machine, root, plan, tuple(p.machine for p in board.others(machine)), (),
+                                 volatile=volatile, published=published, native_notes=notes,
+                                 native_counts=(len(view.projects),len(view.bindings)),
+                                 missing_roots=tuple(
+                                     folder for entry in view.projects.values() for folder in entry["rootPaths"]
+                                     if not _folder_exists(folder)
+                                 ))
+    if root.name == native.DIRECTORY:
+        raise FailSafeError("Registry changed while scanning")
     pending = board.pending(machine)
     source = local_dir / ".codex-global-state.json"
     if not source.is_file():
@@ -1412,7 +1492,7 @@ def project_places(config_path: Path) -> PlacesReport:
     local: dict[str, Any] = {}
     schema_id = None
     try:
-        state = json.loads((locate_local_state_dir(cfg) / ".codex-global-state.json").read_bytes().decode("utf-8-sig"))
+        state = native.state_for(locate_local_state_dir(cfg) / ".codex-global-state.json", strict=cfg.sync.require_sqlite_registry)
         if isinstance(state, dict):
             schema_id = detect_state_schema(state)
             local = dict(state.get("local-projects") or {})
@@ -1445,7 +1525,7 @@ def project_places(config_path: Path) -> PlacesReport:
             here: tuple[str, ...] = ()
             if project_id in local:
                 here = here_roots.get(project_id, ())
-                status = PlaceStatus.HERE if any(_folder_exists(item) for item in here) else PlaceStatus.MISSING_HERE
+                status = PlaceStatus.HERE if here and all(_folder_exists(item) for item in here) else PlaceStatus.MISSING_HERE
             elif project_id in skipped:
                 status = PlaceStatus.SKIPPED
             else:
@@ -1457,7 +1537,7 @@ def project_places(config_path: Path) -> PlacesReport:
                     if same_folder:
                         here = same_folder[0]
                         status = (
-                            PlaceStatus.HERE if any(_folder_exists(item) for item in here)
+                            PlaceStatus.HERE if here and all(_folder_exists(item) for item in here)
                             else PlaceStatus.MISSING_HERE
                         )
                     else:
@@ -1471,7 +1551,7 @@ def project_places(config_path: Path) -> PlacesReport:
                     if len(known) == 1:
                         here = here_roots.get(known[0], ())
                         status = (
-                            PlaceStatus.HERE if any(_folder_exists(item) for item in here)
+                            PlaceStatus.HERE if here and all(_folder_exists(item) for item in here)
                             else PlaceStatus.MISSING_HERE
                         )
                 except RootMappingAmbiguous:
@@ -1775,7 +1855,11 @@ def check_codex(config_path: Path, *, gate: SafetyGate | None = None) -> CodexHe
     source = local_dir / ".codex-global-state.json"
     valid: bool | None = None
     recognised = True
-    if source.is_file():
+    if native.active(local_dir):
+        native.read(local_dir, strict=cfg.sync.require_sqlite_registry)
+        source = local_dir / native.GLOBAL
+        valid = True
+    elif source.is_file():
         try:
             report = validate_global_state_references(source.read_bytes())
             valid = report.status in {ValidationStatus.PASS, ValidationStatus.PASS_WITH_WARNING}
@@ -2091,7 +2175,7 @@ def check_project_files(
     local_dir = locate_local_state_dir(cfg)
     source = local_dir / ".codex-global-state.json"
     try:
-        state = json.loads(source.read_bytes().decode("utf-8-sig"))
+        state = native.state_for(source, strict=cfg.sync.require_sqlite_registry)
     except FileNotFoundError:
         return ProjectFilesReport(machine)
     except (OSError, UnicodeDecodeError, ValueError) as exc:
@@ -2102,9 +2186,14 @@ def check_project_files(
         if not isinstance(entry, dict):
             continue
         roots = project_root_paths(schema_id, entry) if schema_id else ()
-        if roots:
-            # Codex's sidebar shows the folder's name.
-            projects[str(project_id)] = (roots[0], Path(roots[0]).name or str(entry.get("name") or ""))
+        for index, folder in enumerate(roots):
+            # Keep the original key for the primary root. Additional keys are
+            # stable across mapped paths. Never compare two different folders
+            # solely because they once occupied the same slot.
+            key = str(project_id) if not index else f"{project_id}#root-{index}"
+            if key in projects:
+                raise FailSafeError("Ambiguous project folder key")
+            projects[key] = (folder, Path(folder).name or str(entry.get("name") or ""))
 
     from concurrent.futures import ThreadPoolExecutor
 
@@ -2132,7 +2221,7 @@ def check_project_files(
     for peer in board.others(machine):
         for peer_id, published in sorted(peer.projects.items()):
             local_id = peer_id if peer_id in projects else None
-            if local_id is None:
+            if local_id is None or "#root-" in peer_id:
                 try:
                     local_id = by_root.get(root_key(map_root(peer.machine, published["root"])))
                 except RootMappingAmbiguous:
@@ -3703,6 +3792,7 @@ class HandoffResult:
     #: (`HANDOFF_STEPS`).
     #: The handoff itself happened; the next sync does them again.
     steps_not_done: tuple[str, ...] = ()
+    project_review: tuple[str, ...] = ()
     #: Codex was open and quit when asked (`[sync] close_codex`, D-029).
     codex_closed: bool = False
     #: The other machine the chats were paired with, so a page can open
@@ -3968,6 +4058,10 @@ def run_handoff(
         # follows would be refused anyway.
         _make_safety_gate(cfg).require(OperationKind.SYNC)
 
+        state_dir = locate_local_state_dir(cfg)
+        sqlite_mode = native.active(state_dir)
+        if sqlite_mode:
+            native.read(state_dir, strict=cfg.sync.require_sqlite_registry, publishing=True)
         board = read_board(root)
         for name, reason in sorted(board.unreadable.items()):
             LOG.warning("handoff file %s is not believed: %s", name, reason)
@@ -4028,6 +4122,9 @@ def run_handoff(
                 ),
                 collisions=sum(1 for item in unresolved if item.action is TransferAction.BLOCKED_TARGET_COLLISION),
             )
+        # Check the shared catalogue after waiting for delivery, before
+        # publishing a plan or touching either side of the transfer.
+        checked = sync_projects(config_path) if sqlite_mode else None
         plan_path = plans / f"handoff-sessions-plan-{pair}.json"
         save_transfer_plan(plan, plan_path)
 
@@ -4059,7 +4156,7 @@ def run_handoff(
         event_progress=event_progress,
         parse_cache=parse_cache,
     )
-    # Projects, names and the catalogue come after both halves and are each
+    # For legacy JSON, projects, names and the catalogue come after both halves and are each
     # applied by the plan they build. Each is re-done by the next sync, so one
     # that fails -- a peer's file arriving mid-run, Codex starting, a locked
     # database -- is logged and reported, and never costs the handoff record
@@ -4079,9 +4176,22 @@ def run_handoff(
     # Projects last: a chat binding may name a chat the transfer just wrote.
     # A merge never needs a person (an ambiguous project is left alone).
     report_progress(progress, "sync_projects", 0, 0)
-    projects = step("projects", lambda: sync_projects(
-        config_path, origin=origin, planned_here=True, parse_cache=parse_cache,
-    ))
+    if checked is not None:
+        try:
+            projects = sync_projects(
+                config_path, origin=origin, confirm_plan=checked.plan.plan_id, parse_cache=parse_cache,
+            )
+        except Exception as exc:
+            if will_write_cloud:
+                _remember_handoff_owed(owed)
+            raise FailSafeError(
+                f"Partial sync. Settings or chats may have changed. No handoff announced. "
+                f"Check projects and retry on this machine. {exc}"
+            ) from exc
+    else:
+        projects = step("projects", lambda: sync_projects(
+            config_path, origin=origin, planned_here=True, parse_cache=parse_cache,
+        ))
     # A chat archived or brought back on the other machine arrived as a file
     # move; Codex's catalogue row still names the old path and state until it
     # is pointed at the file (D-035).
@@ -4109,13 +4219,21 @@ def run_handoff(
     except Exception:
         LOG.exception("project files were not checked")
         files_report = None
+    if sqlite_mode and (skipped or files_report is None):
+        if will_write_cloud or projects.published:
+            _remember_handoff_owed(owed)
+        raise FailSafeError(
+            "Partial sync. No handoff announced. Review the log and retry on this machine. "
+            + ", ".join(skipped or ["project files"])
+        )
     to_cloud = len(ctx.plan.to_cloud) + sum(
         1 for item in plan.items if transfer_direction(item) == "mirror"
     )
     # A run that wrote nothing to the cloud hands nothing off: a new id would
     # make every other machine wait for a "delivery" of what it already has --
     # unless an earlier run wrote and could not announce it (CS-464).
-    handed_off = to_cloud > 0 or owed.is_file()
+    project_delivery = cfg.sync.require_sqlite_registry and projects and projects.published
+    handed_off = bool(to_cloud > 0 or owed.is_file() or project_delivery)
     own_files: dict = {}
     if handed_off:
         try:
@@ -4127,6 +4245,8 @@ def run_handoff(
             LOG.error("nothing handed off: %s; the next sync hands it off", exc)
             handed_off = False
             _remember_handoff_owed(owed)
+            if sqlite_mode:
+                raise FailSafeError("Partial sync. Handoff verification failed. Retry on this machine.") from exc
     # A run that only sends (`sync.direction = to_cloud`) loaded nothing from
     # anyone: marking their handoffs taken would tell the watcher "you can
     # start Codex" and stop "not loaded here" for work that never came (CS-503).
@@ -4188,6 +4308,7 @@ def run_handoff(
         chat_names_kept=names.plan.kept if names else 0,
         chat_names_waiting=names.plan.waiting if names else 0,
         steps_not_done=tuple(skipped),
+        project_review=projects.review if sqlite_mode and projects else (),
         codex_closed=bool(closed and closed.accepted),
         project_files_behind=files_report.warnings if files_report else (),
         chats_not_loaded=left_behind,
@@ -4287,6 +4408,8 @@ class FullSyncSummary:
     project_changes: int | None
     waiting_for: tuple[str, ...]
     volatile: bool
+    project_review: tuple[str, ...] = ()
+    chats_only: bool = False
 
 
 def summarize_full_sync(preview: FullSyncPreview) -> FullSyncSummary:
@@ -4304,6 +4427,12 @@ def summarize_full_sync(preview: FullSyncPreview) -> FullSyncSummary:
         project_changes=projects.plan.action_count if projects is not None else None,
         waiting_for=preview.waiting_for,
         volatile=preview.volatile,
+        project_review=getattr(projects, "review", ()),
+        chats_only=bool(
+            getattr(projects, "native_counts", ())
+            and preview.files.config.targets.include_roots == ["sessions"]
+            and preview.files.config.sync.session_mode == "all"
+        ),
     )
 
 
@@ -4332,6 +4461,7 @@ def preview_full_sync(
     parse_cache = _session_parse_cache(config_path, cfg, locate_local_state_dir(cfg))
     files = build_context(
         config_path, enforce_safety=enforce_safety, conflict_policy=conflict_policy, direction=direction,
+        preview_only=True,
     )
     source, chats, _ = _full_sync_chat_plan(
         config_path, cfg, board, machine, pending, progress=progress, conflict_policy=conflict_policy,
@@ -4766,6 +4896,7 @@ def restore_global_state(
     cfg = load_config(config_path)
     machine = require_guardian_identity(cfg)
     local_dir = locate_local_state_dir(cfg)
+    native.guard(local_dir)
     source = local_dir / ".codex-global-state.json"
     root = cfg.guardian.root_dir
     if confirm_plan is None:
@@ -4837,6 +4968,7 @@ def scan_project_move(config_path: Path, *, project_id: str, new_root: Path) -> 
     """
     cfg = load_config(config_path)
     local_dir = locate_local_state_dir(cfg)
+    native.guard(local_dir)
     volatile = _make_safety_gate(cfg).check(OperationKind.SESSION_SCAN).process_state is not ProcessState.STOPPED
     source = local_dir / ".codex-global-state.json"
     state = _read_state_for_preview(cfg, source)
@@ -4891,6 +5023,7 @@ def apply_project_move_plan(
     except (OSError, ValueError) as exc:
         raise ConfigError(f"Cannot read project move plan {plan_path}: {exc}") from exc
     local_dir = locate_local_state_dir(cfg)
+    native.guard(local_dir)
     source = local_dir / ".codex-global-state.json"
     gate = _make_safety_gate(cfg)
 
