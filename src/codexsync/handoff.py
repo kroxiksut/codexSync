@@ -417,7 +417,7 @@ class Fingerprinter:
         wanted_keys = set(wanted) if wanted is not None else None
         marks: dict[str, FileMark] = {}
         for relative, meta in index.items():
-            if any(part in SECRET_NAMES for part in relative.split("/")):
+            if any(part.casefold() in SECRET_NAMES for part in relative.split("/")):
                 continue
             key = path_key(relative)
             if wanted_keys is not None and key not in wanted_keys:
@@ -436,6 +436,25 @@ class Fingerprinter:
                     continue
                 self._cache[relative] = (meta.size, meta.mtime_ns, digest)
             marks[key] = FileMark(meta.size, digest)
+        # The catalogue lives beside the manifest, outside the mirror.
+        # Include every immutable revision so delivery can tolerate a newer
+        # publication, but cannot mistake a missing parent for a complete run.
+        if cfg.sync.require_sqlite_registry and cfg.state.manifest_file:
+            from . import native_registry
+            from .exceptions import FailSafeError
+
+            try:
+                board = native_registry.board_at(cfg.state.manifest_file.parent / native_registry.DIRECTORY)
+            except FailSafeError as exc:
+                if strict:
+                    raise HandoffError(str(exc)) from exc
+                return marks
+            if strict and board.own(cfg.identity.machine_id) is None:
+                raise HandoffError("Missing SQLite project publication")
+            for name, (size, digest) in getattr(board, "receipts", {}).items():
+                key = path_key("../" + native_registry.DIRECTORY + "/" + name)
+                if wanted_keys is None or key in wanted_keys:
+                    marks[key] = FileMark(size, digest)
         return marks
 
     def _hash(self, path: Path, strict: bool) -> str:
