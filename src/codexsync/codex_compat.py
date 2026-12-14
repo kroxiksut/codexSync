@@ -135,6 +135,15 @@ def check_codex_compat(
     ):
         unknown.append(CompatPart(REBUILD_STATUS, "CATALOGUE_STATUS_UNKNOWN"))
 
+    from . import native_registry
+    from .exceptions import FailSafeError
+    if native_registry.active(state_root):
+        try:
+            native_registry.read(state_root, strict=True)
+        except FailSafeError:
+            unknown.append(CompatPart(GLOBAL_STATE, "SQLITE_REGISTRY_MISMATCH"))
+        return CompatReport(read_codex_version(state_root), tuple(unknown), tuple(unchecked))
+
     if global_state is None:
         global_state = observe_global_state(state_root / ".codex-global-state.json", max_state_bytes)
     if global_state.status is GlobalStateStatus.AVAILABLE:

@@ -1350,6 +1350,8 @@ def _run_full_sync(args: argparse.Namespace, config_path: Path, cfg: AppConfig) 
 def _print_full_preview(summary, config_path: Path, *, title: str) -> None:
     """What a full sync would do: `sync` without `--apply`, and `plan` (CS-411)."""
     print(f"{title} on {summary.machine} (chats paired with {summary.source}); nothing was written.")
+    if getattr(summary, "chats_only", False):
+        print("  Scope includes all chats and archives across projects. Settings files excluded.")
     if summary.volatile:
         print(
             "  Codex is running: this is a picture of a state it is still writing; "
@@ -1370,6 +1372,8 @@ def _print_full_preview(summary, config_path: Path, *, title: str) -> None:
             f"  projects: {summary.projects_to_add} to add, "
             f"{summary.project_changes} change(s) to the project list"
         )
+    for detail in getattr(summary, "project_review", ()):
+        print(f"  Review in Codex | {detail}")
     if summary.waiting_for:
         print(
             "  waiting for the cloud to deliver: " + ", ".join(summary.waiting_for)
@@ -1463,6 +1467,8 @@ def _print_handoff_result(result) -> None:
             f"  chat files Codex still does not list after rebuilding: {result.chats_codex_ignores} "
             "(the files are in place; `sessions catalogue` lists them)"
         )
+    for detail in getattr(result, "project_review", ()):
+        print(f"  Review in Codex | {detail}")
     for name in result.steps_not_done:
         print(f"  not done this time, the next sync tries again (the log says why): {name}")
     print(
@@ -2048,6 +2054,9 @@ def _project_sync_json(result: ProjectSyncResult) -> dict:
         "folder": str(result.root),
         "plan_id": plan.plan_id,
         "from_machines": list(result.pending),
+        **({"registry": "sqlite-read-only", "local_counts": result.native_counts, "missing_roots": result.missing_roots,
+            "assignment_review": [dict(peer=m, thread=t, project=n, reason=r)
+                                  for m,t,n,r in result.native_notes]} if result.native_counts else {}),
         "unreadable": list(result.unreadable),
         "volatile": result.volatile,
         "projects": [
@@ -2143,6 +2152,13 @@ def _print_places(report: PlacesReport, *, everything: bool) -> None:
 
 def _print_project_sync(result: ProjectSyncResult, *, applied: bool) -> None:
     plan = result.plan
+    if result.native_counts:
+        projects, bindings = result.native_counts
+        print(f"SQLite (read-only): {projects} projects, {bindings} assigned chats. Local metadata protected.")
+        for folder in result.missing_roots:
+            print(f"  MISSING_FOLDER | {folder}")
+        for peer, tid, name, status in result.native_notes:
+            print(f"  {status}: {tid} -> {name!r} ({peer})")
     print(f"Projects on {result.machine}, from: {', '.join(result.pending) or 'no new list from another machine'}")
     for name in result.unreadable:
         print(f"  not believed: {name}")
@@ -2172,7 +2188,7 @@ def _print_project_sync(result: ProjectSyncResult, *, applied: bool) -> None:
     if applied:
         print(f"  written: {result.written}; this machine's list published: {'yes' if result.published else 'unchanged'}")
     else:
-        if not plan.writes:
+        if not plan.writes and not result.review:
             print("  Nothing to change here.")
         if result.volatile:
             print("  Codex is running: this is a preview. Close Codex, preview again, then apply.")
@@ -2307,7 +2323,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in {"plan", "sync", "restore"}:
             try:
                 cfg_for_verbose = load_config(config_path)
-                _configure_file_logging(cfg_for_verbose, verbose=args.verbose)
+                preview = args.command == "plan" or (
+                    args.command == "sync" and not args.apply
+                    and (args.dry_run or cfg_for_verbose.sync.dry_run_default)
+                )
+                if not (preview and cfg_for_verbose.sync.require_sqlite_registry):
+                    _configure_file_logging(cfg_for_verbose, verbose=args.verbose)
                 _emit_verbose_process_snapshot(args.verbose, cfg_for_verbose)
             except ConfigError:
                 # Preserve existing behavior: detailed config errors are handled below.
