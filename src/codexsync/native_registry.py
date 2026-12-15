@@ -138,6 +138,29 @@ def validate_desktop(settings, projects, ids, mapping):
     return order
 
 
+def _pending_desktop_assignments(settings, host_path):
+    """Recognize explicitly pending assignments for this local host."""
+    prefix = "electron-owner-value:app-server-projects-migration-by-host:"
+    records = []
+    for value, in settings.execute(
+        "SELECT value FROM settings WHERE scope='global' AND key GLOB ?", (prefix + "*",)
+    ):
+        hosts = json.loads(value, object_pairs_hook=_pairs)
+        require(isinstance(hosts, dict), "invalid project migration settings")
+        records.extend(record for host, record in hosts.items()
+                       if host.startswith("local:") and root_key(host[6:]) == host_path)
+    if len(records) != 1 or not isinstance(records[0], dict):
+        return set()
+    record = records[0]
+    pending = record.get("pendingThreadAssignmentIds")
+    if (type(record.get("version")) is int and record["version"] == 1
+            and record.get("projectsMigrated") is True
+            and record.get("threadAssignmentsMigrated") is False
+            and isinstance(pending, list) and all(_text(tid) for tid in pending)):
+        return set(pending)
+    return set()
+
+
 def read(root, *, strict=False, host_root=None, publishing=False):
     try:
         require(
@@ -156,10 +179,11 @@ def read(root, *, strict=False, host_root=None, publishing=False):
                     desktop[key] = json.loads(value, object_pairs_hook=_pairs)
             hosts = desktop.get(HOST_MAP, {})
             require(isinstance(hosts, dict), "invalid host map")
+            host_path = root_key(str((host_root or root).absolute()))
             local = [
                 mapping
                 for host, mapping in hosts.items()
-                if host.startswith("local:") and root_key(host[6:]) == root_key(str((host_root or root).absolute()))
+                if host.startswith("local:") and root_key(host[6:]) == host_path
             ]
             require(len(local) <= 1 and all(isinstance(m, dict) for m in local), "ambiguous host")
             mapping = local[0] if local else {}
@@ -208,7 +232,10 @@ def read(root, *, strict=False, host_root=None, publishing=False):
                 if pid is not None:
                     require(pid in ids, "orphan chat binding")
                     bindings[tid] = ids[pid]
+            desktop_only = set()
+            pending_unindexed = set()
             if strict:
+                pending = _pending_desktop_assignments(settings, host_path)
                 assignments = desktop.get("thread-project-assignments", {})
                 require(isinstance(assignments, dict), "invalid desktop assignments")
                 for tid, assignment in assignments.items():
@@ -222,10 +249,16 @@ def read(root, *, strict=False, host_root=None, publishing=False):
                     if kind == "remote":
                         continue
                     expected = ids.get(key) if kind == "app-server" else key
-                    require(expected is not None and bindings.get(tid) == expected,
+                    if kind == "local" and tid in pending and tid not in bindings and key in projects:
+                        if tid not in seen:
+                            pending_unindexed.add(tid)
+                            continue
+                        bindings[tid] = key
+                        desktop_only.add(tid)
+                    require(expected in projects and bindings.get(tid) == expected,
                             "desktop binding disagrees with threads.project_id for " + tid)
         require(before == stamp(root), "database changed during read")
-        return View(projects, bindings, seen, ids)
+        return View(projects, bindings, seen, ids, desktop_only, pending_unindexed)
     except (OSError, sqlite3.Error, ValueError, TypeError, RecursionError) as exc:
         raise FailSafeError("Cannot read SQLite project registry: " + str(exc)) from exc
 
@@ -236,6 +269,8 @@ class View:
     bindings: dict
     seen: set
     ids: dict
+    desktop_only: set[str] = field(default_factory=set)
+    pending_unindexed: set[str] = field(default_factory=set)
 
     def state(self):
         return {

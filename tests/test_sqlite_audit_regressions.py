@@ -396,3 +396,52 @@ class AuditTests(fixtures._Workspace):
             for name in (reg.GLOBAL, "state_5.sqlite"):
                 with reg.reader(restored / name) as copy:
                     self.assertEqual(copy.execute("PRAGMA user_version").fetchone()[0], 9)
+
+    def test_explicitly_pending_local_assignment_survives_in_the_project_view(self):
+        _, home = self.machine_with_catalog(assigned=False)
+        assignment = {fixtures.TID: {"projectId": "shared", "projectKind": "local"}}
+        pending = {
+            "local:" + str(home): {
+                "version": 1,
+                "projectsMigrated": True,
+                "threadAssignmentsMigrated": False,
+                "pendingThreadAssignmentIds": [fixtures.TID],
+            }
+        }
+        for key, value in (
+            ("thread-project-assignments", assignment),
+            ("electron-owner-value:app-server-projects-migration-by-host:test-owner", pending),
+        ):
+            change(home / reg.GLOBAL, "INSERT INTO settings VALUES ('global',?,?)",
+                   (key, json.dumps(value)))
+        view = reg.read(home, strict=True)
+        self.assertEqual(view.publication("Desktop").bindings, {fixtures.TID: "shared"})
+        with contextlib.closing(sqlite3.connect(home / "state_5.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT project_id FROM threads").fetchone(), (None,))
+
+    def test_explicitly_pending_unindexed_chat_does_not_invent_a_binding(self):
+        _, home = self.machine_with_catalog(assigned=False)
+        change(home / "state_5.sqlite", "DELETE FROM threads WHERE id=?", (fixtures.TID,))
+        assignment = {fixtures.TID: {"projectId": "shared", "projectKind": "local"}}
+        pending = {
+            "local:" + str(home): {
+                "version": 1,
+                "projectsMigrated": True,
+                "threadAssignmentsMigrated": False,
+                "pendingThreadAssignmentIds": [fixtures.TID],
+            }
+        }
+        for key, value in (
+            ("thread-project-assignments", assignment),
+            ("electron-owner-value:app-server-projects-migration-by-host:test-owner", pending),
+        ):
+            change(home / reg.GLOBAL, "INSERT INTO settings VALUES ('global',?,?)",
+                   (key, json.dumps(value)))
+        view = reg.read(home, strict=True)
+        self.assertNotIn(fixtures.TID, view.seen)
+        self.assertNotIn(fixtures.TID, view.publication("Desktop").bindings)
+        self.assertEqual(view.pending_unindexed, {fixtures.TID})
+        change(home / reg.GLOBAL, "DELETE FROM settings WHERE key LIKE 'electron-owner-value:%'")
+        with self.assertRaises(FailSafeError):
+            reg.read(home, strict=True)
+
