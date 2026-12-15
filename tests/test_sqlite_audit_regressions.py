@@ -445,3 +445,37 @@ class AuditTests(fixtures._Workspace):
         with self.assertRaises(FailSafeError):
             reg.read(home, strict=True)
 
+    def test_preview_and_plan_rebuild_never_open_live_wal_shared_index(self):
+        import os
+        from codexsync import sqlite_audit
+
+        cfg, home = self.machine_with_catalog("Laptop")
+        database = home / "state_5.sqlite"
+        with contextlib.closing(sqlite3.connect(database)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("UPDATE threads SET name = 'Committed in WAL'")
+            writer.commit()
+            contents = {
+                suffix: database.with_name(database.name + suffix).read_bytes()
+                for suffix in ("", "-wal", "-shm")
+            }
+        for suffix, payload in contents.items():
+            database.with_name(database.name + suffix).write_bytes(payload)
+
+        shared_index = database.with_name(database.name + "-shm")
+        original = shared_index.stat()
+        real_connect = sqlite_audit._read_only_connect
+
+        def connect(path, timeout):
+            if path.resolve() == database.resolve():
+                # SQLite may update a live shared index during a read-only open.
+                os.utime(shared_index, ns=(original.st_atime_ns, original.st_mtime_ns + 2_000_000_000))
+            return real_connect(path, timeout)
+
+        with patch.object(sqlite_audit, "_read_only_connect", side_effect=connect):
+            plan = app.scan_session_transfer(cfg, source_machine="Laptop", target_machine="Desktop")
+            fresh, _, _ = app._rebuild_transfer_plan(load_config(cfg), home, self.cloud, plan, None)
+        self.assertFalse(plan.volatile)
+        self.assertEqual(fresh.plan_id, plan.plan_id)
+        self.assertEqual(shared_index.read_bytes(), contents["-shm"])
+        self.assertEqual(shared_index.stat().st_mtime_ns, original.st_mtime_ns)

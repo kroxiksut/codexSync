@@ -233,6 +233,7 @@ from .semantic_transfer import (
 )
 from .semantic_store import SemanticStore
 from .jsonl_codec import JSONL_READ_ERRORS, JsonlCodec, codec_of, open_jsonl
+from .sqlite_observation import observe_sqlite
 from .sqlite_audit import (
     PlacementStatus,
     ThreadActivity,
@@ -2621,7 +2622,8 @@ def scan_session_transfer(
         parse_cache=parse_cache,
     )
     resolutions = load_branch_resolutions(resolutions_path) if resolutions_path else {}
-    placements = read_thread_placements(local_dir)
+    # Read a snapshot so SQLite cannot rewrite the live WAL shared index.
+    placements = observe_sqlite(local_dir).placements
     return build_transfer_plan(
         prefer_catalogued_copies(local_catalog, placements), remote_catalog,
         local_root=local_dir, remote_root=cloud_dir,
@@ -3127,7 +3129,8 @@ def _rebuild_transfer_plan(
         max_line_bytes=cfg.semantic.max_jsonl_line_bytes,
         parse_cache=parse_cache,
     )
-    placements = read_thread_placements(local_dir)
+    # Read a snapshot so SQLite cannot rewrite the live WAL shared index.
+    placements = observe_sqlite(local_dir).placements
     local_catalog = prefer_catalogued_copies(local_catalog, placements)
     fresh = build_transfer_plan(
         local_catalog, remote_catalog,
