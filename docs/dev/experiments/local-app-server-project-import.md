@@ -1,0 +1,91 @@
+# Local App Server project import experiment
+
+## Scope
+
+Tested on 2026-12-15 with Windows 10 build 19045 and Codex CLI 0.177.4.
+The installed desktop package was 26.1209.5187.0. All requests went over
+stdio to App Server processes with fresh synthetic profiles, a loopback-only
+model provider, and no credentials. No model turn was started. Test data
+and writes by App Server were restricted to the scratch profiles.
+
+The CLI's generated schema exposes the project methods as experimental.
+A stable-session request to `project/list` was rejected with `-32600`.
+See the [App Server documentation](https://learn.chatgpt.com/docs/app-server)
+and the [protocol source](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/src/protocol/common.rs).
+
+Run `python scripts/probe_local_project_import.py` from the checkout to
+repeat the transfer, empty-project, retry, and confirmation tests. The
+script creates its own scratch profiles below `.tmp-tests`. It also models
+an existing strict desktop profile with a synthetic desktop catalogue.
+
+## Observations
+
+| Test | Result |
+| --- | --- |
+| First import with two synthetic histories and two mapped target roots | `project/import` created a project with a different local ID and assigned both original thread IDs. Both histories were readable. |
+| Repeat, restart and empty project | The same idempotency key returned the same target ID. The project and assignments survived an App Server restart. An empty project was listed with no threads. |
+| Missing thread | The import returned `thread not found` and left no new project or partial assignment in the fixture. |
+| Late-arriving history | Repeating a completed `project/import` did not assign the newly arrived thread. `thread/metadata/update` assigned it explicitly. A later retry of the original import did not reverse an independently changed assignment. An archived history stayed archived and byte-for-byte unchanged after assignment. |
+| Missing root | App Server accepted the absolute root path and left the directory absent. Creating the proposed directory after confirming the plan succeeded before import. |
+| Declined or changed plan | A confirmation-flow probe left folders, projects and assignments untouched when no confirmation was given or the planned thread set changed. Confirmation of the exact plan created only its missing root and then assigned both threads. |
+| Different working directory | Import preserved the source thread working directory even when it did not exist on the target. An explicit `thread/resume` with the mapped target directory changed the saved directory and kept the thread ID and project. It also appended a record to the rollout, so resume is unsuitable as an incidental import step. |
+
+## Proposed confirmation
+
+After receiving histories, show a project import plan for the destination.
+Display each project, its target folders, folders to create, chats ready for
+assignment, and chats still waiting to be indexed. Include empty projects.
+Require confirmation of that exact plan before creating any directories or
+asking App Server to import or assign. Declining leaves the plan pending
+and allows it to be regenerated later.
+
+Only create a directory at a resolved target path shown in the approved
+plan. If the mapping is unclear, request a local destination before offering
+confirmation. Detect an existing file or an unexpected path change before
+applying. Creating a folder provides a place for project files. File
+synchronization is a separate operation. Recheck project IDs, existing
+assignments and expected roots for each retry. A chat assigned to a different
+project requires review. A failed or partial apply must report the effects
+that already happened and preserve the ability to retry.
+
+The CLI can read this proposal now. With the strict SQLite profile enabled,
+run `codexsync -c <config> projects import-preview --source-machine Desktop`
+on the receiving machine. Use the publishing machine's actual ID. The
+preview includes destination paths, folders that would be created, and
+per-chat readiness. Use `--json` for structured output. It does not start
+App Server or apply an import.
+
+Previews mark matching names under different identities, shared destinations,
+linked paths, and chats with missing or ambiguous histories for review.
+Replacing an existing directory changes the plan ID even when the path
+is the same. A running Codex or unknown process state makes the preview
+provisional. A protected state, backup, or coordination directory is never
+proposed as a target.
+
+The SQLite observation also handles a reused WAL on Windows. The source
+reader validates the current frames, both copies of the shared-index
+header, and the final committed frame before ignoring the old tail.
+The regression uses a real SQLite WAL reset and tests damaged evidence as
+well. A read-only check on Desktop then returned an available thread catalogue
+after the previous reader had refused its recycled WAL.
+
+## Desktop acceptance test
+
+The App Server probe produced no `.codex-global-state.json` or
+`.codex-global-state.sqlite` in the synthetic destination. Successful API
+reads and restarts verify backend persistence. When the fixture starts
+with a pre-existing, consistent desktop catalogue, the API-only import
+leaves it unchanged. The strict reader then refuses the divergent catalogue
+with `desktop local-projects differs from the native catalogue`. This is a
+reproducible reason to keep the live import disabled. The desktop sidebar still
+needs a test under a separate Windows user or VM with an isolated Codex
+Desktop profile. [OpenAI Codex issue 54482](https://github.com/openai/codex/issues/54482)
+reports a distinct desktop project assignment cache and reversions after
+App Server changes on earlier desktop versions.
+
+Acceptance requires the imported project, its chats and the empty project
+to appear in the sidebar, stay visible after restarting Codex Desktop, and
+remain duplicate-free after a repeated transfer. Also verify the actual
+working folder when continuing a transferred chat. Keep the existing SQLite
+write constraints and project registry gates until that evidence exists.
+These findings do not enable any production import.

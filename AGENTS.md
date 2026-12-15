@@ -19,7 +19,9 @@ the way.
 
 ## Constraints
 
-* Only operate on local files; no Codex APIs, no network interception
+* Only operate on local files and do not intercept network traffic. Production
+  sync does not call Codex APIs. The project import experiment may use a local
+  App Server over stdio with synthetic profiles, as described in `AI_RULES.md`.
 * Do not extract credentials or tokens (`auth.json` is never copied, at any depth)
 * Do not modify Codex binaries
 * Do not check cloud client process state or free space on cloud storage
