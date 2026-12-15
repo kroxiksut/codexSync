@@ -1253,6 +1253,48 @@ def _folder_exists(root: str) -> bool:
         return False
 
 
+def preview_project_import(config_path: Path, *, source_machine: str | None = None):
+    """Preview imports of one peer's SQLite projects without starting Codex."""
+    from .project_import import build_import_preview, usable_indexed_histories
+
+    cfg = load_config(config_path)
+    machine = _handoff_machine(cfg)
+    local_dir = locate_local_state_dir(cfg)
+    if not cfg.sync.require_sqlite_registry:
+        raise ConfigError("Project import preview requires the strict SQLite registry profile")
+    gate = _make_safety_gate(cfg)
+    start_state = gate.check(OperationKind.SESSION_SCAN).process_state
+    before = native.stamp(local_dir)
+    directory = projects_root(cfg)
+    board = read_project_board(directory)
+    peers = board.others(machine)
+    if source_machine is not None:
+        peers = [peer for peer in peers if peer.machine == source_machine]
+    if len(peers) != 1:
+        raise ConfigError("Choose one peer with --source-machine. It must have published a project list.")
+    peer = peers[0]
+    view = native.read(local_dir, strict=True)
+    mapper = _root_mapper(cfg, machine)
+    # Validate the publication before treating its roots and bindings as a proposal.
+    native.preview(view, board, machine, mapper)
+    histories = usable_indexed_histories(local_dir, peer.bindings.keys())
+    protected = tuple(path for path in (
+        local_dir, cfg.paths.cloud_root_dir, cfg.paths.backup_dir, cfg.paths.temp_dir,
+        cfg.state_backup.root_dir, cfg.guardian.root_dir, cfg.semantic.root_dir, directory,
+    ) if path is not None)
+    plan = build_import_preview(
+        machine, view, peer, mapper, usable_histories=histories, protected_roots=protected,
+        volatile=start_state is not ProcessState.STOPPED,
+    )
+    if (
+        gate.check(OperationKind.SESSION_SCAN).process_state is not start_state
+        or native.stamp(local_dir) != before
+        or native.heads_of(read_project_board(directory)) != native.heads_of(board)
+    ):
+        raise FailSafeError("Project data changed during import preview. Run the preview again.")
+    return plan
+
+
 def sync_projects(
     config_path: Path,
     *,

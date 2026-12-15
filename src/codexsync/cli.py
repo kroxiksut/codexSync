@@ -20,6 +20,7 @@ from .app import (
     sync_projects,
     place_project,
     project_places,
+    preview_project_import,
     project_removals,
     decide_project_removal,
     PlacesReport,
@@ -1042,6 +1043,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --confirm-plan: run every check, including the process gate, and write nothing",
     )
     projects_sync.add_argument("--json", action="store_true", dest="as_json", help="Machine-readable output")
+    project_import_preview = projects_sub.add_parser(
+        "import-preview",
+        help="Inspect proposed local projects, folders and chat assignments without writing",
+    )
+    project_import_preview.add_argument("--source-machine", help="Peer that published the projects")
+    project_import_preview.add_argument("--json", dest="as_json", action="store_true")
     projects_files = projects_sub.add_parser(
         "files",
         help="Whether this machine's project folders hold what other machines last had; writes nothing",
@@ -2197,6 +2204,10 @@ def _print_project_sync(result: ProjectSyncResult, *, applied: bool) -> None:
             f"  Apply with: codexsync projects sync --confirm-plan {plan.plan_id} "
             "(also publishes this machine's list for the others)"
         )
+    if result.native_counts and any(
+        "NOT_REGISTERED_LOCALLY" in item.codes for item in plan.items
+    ):
+        print("  Inspect destination folders and chat readiness with `codexsync projects import-preview`.")
 
 
 def _print_handoff_status(status: HandoffStatus) -> None:
@@ -2926,6 +2937,39 @@ def main(argv: list[str] | None = None) -> int:
             )
             label = "Session transfer dry-run finished" if args.dry_run else "Session transfer finished"
             print(f"{label}. branches={written}")
+            return int(ExitCode.OK)
+
+        if args.command == "projects" and args.projects_command == "import-preview":
+            from dataclasses import asdict
+            from unicodedata import category
+
+            preview = preview_project_import(config_path, source_machine=args.source_machine)
+            if args.as_json:
+                payload = asdict(preview)
+                for item, data in zip(preview.projects, payload["projects"], strict=True):
+                    data["ready"] = item.ready and not preview.volatile
+                print(json.dumps(payload))
+            else:
+                def safe_text(value: str) -> str:
+                    return "".join(
+                        ascii(char)[1:-1] if category(char) in {"Cc", "Cf"} else char for char in value
+                    )
+
+                print(f"Project import preview from {safe_text(preview.source)} to {safe_text(preview.target)}")
+                if preview.volatile:
+                    print("  Codex is running or its process state is unknown. This preview is provisional.")
+                if not preview.projects:
+                    print("  No pending projects or assignments.")
+                for item in preview.projects:
+                    action = "CREATE_PROJECT" if item.create_project else "EXISTING_PROJECT"
+                    findings = " " + ", ".join(item.codes) if item.codes else ""
+                    readiness = "READY" if item.ready and not preview.volatile else "REVIEW_REQUIRED"
+                    print(f"  {readiness} {action} {safe_text(item.name)} ({safe_text(item.project_key)}){findings}")
+                    for root in item.roots:
+                        print(f"    {root.status} {safe_text(root.destination or root.source)}")
+                    for chat in item.chats:
+                        print(f"    {chat.status} {safe_text(chat.thread_id)}")
+                print("  Preview only. Desktop import verification is pending.")
             return int(ExitCode.OK)
 
         if args.command == "projects" and args.projects_command == "files":

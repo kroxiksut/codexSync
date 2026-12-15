@@ -479,3 +479,31 @@ class AuditTests(fixtures._Workspace):
         self.assertEqual(fresh.plan_id, plan.plan_id)
         self.assertEqual(shared_index.read_bytes(), contents["-shm"])
         self.assertEqual(shared_index.stat().st_mtime_ns, original.st_mtime_ns)
+
+    def test_import_preview_cli_shows_empty_projects_and_does_not_create_folders(self):
+        import io
+        from codexsync import cli
+
+        source_cfg, source_home = self.machine_with_catalog("Desktop")
+        target_cfg, target_home = self.machine_with_catalog("Laptop", assigned=False)
+        destination = self.root / "incoming-empty-project"
+        change(source_home / "state_5.sqlite", "INSERT INTO projects VALUES ('empty', 'Empty', 1)")
+        change(source_home / "state_5.sqlite", "INSERT INTO project_roots VALUES ('empty', ?, 0)",
+               (str(destination),))
+        global_db = source_home / reg.GLOBAL
+        change(global_db, "INSERT OR REPLACE INTO settings VALUES ('global',?,?)",
+               (reg.HOST_MAP, json.dumps({"local:" + str(source_home): {"shared": "Desktop", "empty": "empty"}})))
+        self.desktop(source_home)
+        self.publish(source_cfg)
+        before = reg.stamp(target_home)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            status = cli.main(["-c", str(target_cfg), "projects", "import-preview",
+                               "--source-machine", "Desktop", "--json"])
+        self.assertEqual(status, 0)
+        result = json.loads(output.getvalue())
+        empty = next(item for item in result["projects"] if item["project_key"] == "empty")
+        self.assertTrue(empty["create_project"])
+        self.assertEqual(empty["roots"][0]["status"], "CREATE_DIRECTORY")
+        self.assertFalse(destination.exists())
+        self.assertEqual(before, reg.stamp(target_home))
