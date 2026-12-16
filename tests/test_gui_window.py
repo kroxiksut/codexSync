@@ -550,6 +550,18 @@ class _WindowTestCase(unittest.TestCase):
 
 
 class WindowTests(_WindowTestCase):
+    def test_disposed_window_does_not_start_a_deferred_project_scan(self):
+        from PySide6.QtCore import QCoreApplication, QEvent
+        from codexsync.gui.window import MainWindow
+
+        window = MainWindow(FakeController(), language="en", runner=_InlineRunner())
+        scan = mock.Mock()
+        window.screen("projects").check_files = scan
+        window.deleteLater()
+        QCoreApplication.sendPostedEvents(window, QEvent.DeferredDelete)
+        self.pump()
+        scan.assert_not_called()
+
     def test_the_window_is_titled_with_the_brand_and_has_its_icon(self) -> None:
         window, _ = self.make()
         self.assertEqual(window.windowTitle(), BRAND_NAME)

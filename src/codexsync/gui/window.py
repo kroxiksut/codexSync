@@ -224,7 +224,7 @@ class MainWindow(QMainWindow):
         # start compares and publishes once (D-026). It reads folders, not
         # `.codex`, and runs in the background like any read.
         if controller.config_exists():
-            QTimer.singleShot(0, lambda: self.screen("projects").check_files())
+            QTimer.singleShot(0, self, lambda: self.screen("projects").check_files())
 
         hints = QGuiApplication.styleHints()
         if hasattr(hints, "colorSchemeChanged"):
