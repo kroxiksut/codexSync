@@ -14,9 +14,10 @@ def _display(value: str) -> str:
 
 
 class ProjectImportDialog(QDialog):
-    def __init__(self, host):
+    def __init__(self, host, *, automatic=False):
         super().__init__(host)
         self.host = host
+        self.automatic = automatic
         self.t = host.catalog.text
         self.writing = False
         self.plans = ()
@@ -81,6 +82,12 @@ class ProjectImportDialog(QDialog):
     def loaded(self, model, outcome):
         if self.host.import_dialog is not self:
             return
+        if self.automatic:
+            self.automatic = False
+            if outcome.ok and not outcome.value:
+                self.reject()
+                return
+            self.open()
         self.refresh.setEnabled(True)
         if not outcome.ok:
             self.status.setText(self.host.screen("projects").failure_text(outcome))
@@ -101,8 +108,8 @@ class ProjectImportDialog(QDialog):
         if index < 0:
             return
         plan = self.plans[index]
-        self.catalogue.setVisible(any(chat.status == "WAITING_FOR_INDEX"
-                                      for item in plan.projects for chat in item.chats))
+        waiting = any(chat.status == "WAITING_FOR_INDEX" for item in plan.projects for chat in item.chats)
+        self.catalogue.setVisible(waiting)
         self.tree.blockSignals(True)
         for item in plan.projects:
             action = "new" if item.create_project else "existing"
@@ -122,7 +129,8 @@ class ProjectImportDialog(QDialog):
             else:
                 parent.setDisabled(True)
         self.tree.blockSignals(False)
-        self.status.setText(self.t("projects.import.running" if plan.volatile else "projects.import.notice"))
+        message = "indexing_help" if waiting else "running" if plan.volatile else "notice"
+        self.status.setText(self.t("projects.import." + message))
         self.update_selection()
 
     def detail(self, parent, value, code):

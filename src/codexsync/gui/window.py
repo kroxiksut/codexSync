@@ -320,7 +320,7 @@ class MainWindow(QMainWindow):
             self._update_activity()
             if (current and generation == self._generation and kind == "full_sync"
                     and outcome.ok and getattr(outcome.value, "project_review", ())):
-                self.review_imports()
+                self.review_imports(automatic=True)
 
         def report(phase: str, count: int, total: int) -> None:
             if not self._jobs_book.report(key[0], phase, count, total):
@@ -345,15 +345,16 @@ class MainWindow(QMainWindow):
             self._render_pages(self._watching(kind, page))
             self._update_activity()
 
-    def review_imports(self) -> None:
+    def review_imports(self, *, automatic: bool = False) -> None:
         from .screens.project_import import ProjectImportDialog
 
         if self.import_dialog is not None or self.busy("full_sync"):
             return
-        dialog = ProjectImportDialog(self)
+        dialog = ProjectImportDialog(self, automatic=automatic)
         self.import_dialog = dialog
         dialog.finished.connect(lambda: setattr(self, "import_dialog", None))
-        dialog.open()
+        if not automatic:
+            dialog.open()
         dialog.load()
 
     def busy(self, kind: str) -> bool:

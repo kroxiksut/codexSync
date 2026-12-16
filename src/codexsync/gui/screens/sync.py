@@ -727,7 +727,10 @@ class ResultLinks:
         self.files.clicked.connect(self.open_files)
         self.codex = button(screen.t("sync.link.codex"))
         self.codex.clicked.connect(lambda: screen.host.go_to("recovery", "codex"))
-        self.layout = row(self.recovery, self.places, self.removals, self.new_chats, self.sessions, self.files, self.codex)
+        self.project_import = button(screen.t("projects.import.open"))
+        self.project_import.clicked.connect(screen.host.review_imports)
+        self.layout = row(self.recovery, self.places, self.removals, self.new_chats,
+                          self.sessions, self.files, self.codex, self.project_import)
         self.show(None)
 
     def show_stop(self, outcome) -> None:
@@ -753,6 +756,10 @@ class ResultLinks:
         ))
         self.files.setVisible(bool(result is not None and result.project_files_behind))
         self.codex.setVisible(bool(result is not None and getattr(result, "chats_codex_does_not_list", 0)))
+        import_notes = ("NOT_REGISTERED_LOCALLY |", "NOT_INDEXED_HERE |", "ASSIGN_IN_CODEX |")
+        self.project_import.setVisible(any(
+            detail.startswith(import_notes) for detail in getattr(result, "project_review", ())
+        ))
 
     def open_places(self) -> None:
         """Projects, at the list of other machines' projects, read afresh."""

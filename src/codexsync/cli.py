@@ -1051,7 +1051,7 @@ def build_parser() -> argparse.ArgumentParser:
     project_import_preview.add_argument("--source-machine", help="Peer that published the projects")
     project_import_preview.add_argument("--json", dest="as_json", action="store_true")
     project_import = projects_sub.add_parser(
-        "import", help="Review and confirm an experimental local Desktop import with Codex closed",
+        "import", help="Review and confirm a local Desktop project import with Codex closed",
     )
     project_import.add_argument("--source-machine", required=True, help="Peer that published the projects")
     project_import.add_argument("--dry-run", action="store_true", help="Show the plan without importing")
@@ -2977,12 +2977,15 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"    {root.status} {safe_text(root.destination or root.source)}")
                     for chat in item.chats:
                         print(f"    {chat.status} {safe_text(chat.thread_id)}")
+                if any(chat.status == "WAITING_FOR_INDEX" for item in preview.projects for chat in item.chats):
+                    print("  With Codex closed, run 'sessions catalogue' and follow its confirmation instructions.")
+                    print("  Start Codex, wait for the chats to appear, then close it and review the import again.")
                 if args.projects_command == "import-preview" or args.dry_run:
                     print("  Preview only. Use projects import --source-machine <peer> to confirm.")
                 elif preview.volatile:
                     raise FailSafeError("Close Codex before importing projects.")
                 elif any(item.ready for item in preview.projects):
-                    print("Experimental Desktop import. Only READY projects will be processed.")
+                    print("Only READY projects will be processed.")
                     print("Codex will have access to the listed folders. Missing folders will be created.")
                     if not sys.stdin.isatty() or not sys.stdout.isatty():
                         raise FailSafeError("Review and confirm the import in an interactive terminal.")

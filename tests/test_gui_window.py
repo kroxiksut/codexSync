@@ -619,10 +619,35 @@ class WindowTests(_WindowTestCase):
         window.review_imports()
         dialog = window.import_dialog
         self.assertFalse(dialog.apply_button.isEnabled())
+        self.assertIn(window.catalog.text("projects.import.indexing_help"), dialog.status.text())
         with mock.patch.object(window, "go_to") as navigate:
             dialog.catalogue.click()
             navigate.assert_called_once_with("recovery", "codex")
         controller.import_projects.assert_not_called()
+
+    def test_full_sync_keeps_empty_project_review_dialog_closed(self):
+        window, controller = self.make()
+        result = _full_sync_result()
+        result.project_review = ("ASSIGN_IN_CODEX | desktop | Existing | thread",)
+        controller.outcomes["handoff_now"] = Outcome(value=result)
+        controller.project_imports = mock.Mock(return_value=Outcome(value=()))
+        window.go_to("sync")
+        window.screen("sync").start_run(dry_run=False)
+        controller.project_imports.assert_called_once()
+        self.assertIsNone(window.import_dialog)
+
+    def test_sync_offers_a_way_back_to_deferred_project_imports(self):
+        window, controller = self.make()
+        result = _full_sync_result()
+        result.project_review = ("NOT_REGISTERED_LOCALLY | desktop | Empty | project-id",)
+        controller.outcomes["handoff_now"] = Outcome(value=result)
+        controller.project_imports = mock.Mock(return_value=Outcome(value=()))
+        window.go_to("sync")
+        screen = window.screen("sync")
+        screen.start_run(dry_run=False)
+        self.assertTrue(screen.links.project_import.isVisibleTo(window))
+        screen.links.project_import.click()
+        self.assertEqual(controller.project_imports.call_count, 2)
 
     def test_full_sync_offers_project_import_once_and_later_writes_nothing(self):
         from codexsync.project_import import ImportProject, ImportRoot, ProjectImportPreview

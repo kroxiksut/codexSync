@@ -4,12 +4,14 @@
   "projects.import.state": "状态",
   "projects.import.later": "稍后",
   "projects.import.apply": "导入所选项目",
-  "projects.import.new": "新项目 · {count} 个聊天",
-  "projects.import.existing": "已有项目 · {count} 个聊天",
+  "projects.import.new": "新项目 · 来源聊天 {count} 个",
+  "projects.import.existing": "已有项目 · 来源聊天 {count} 个",
+  "projects.import.VISIBLE_BY_FOLDER": "通过项目文件夹显示",
   "projects.import.empty": "没有待导入的项目或聊天。",
   "projects.import.review": "需要检查",
   "projects.import.running": "请关闭 Codex 并刷新列表以启用导入。",
-  "projects.import.notice": "实验性导入。是否备份本地配置、创建缺失的文件夹并在 Codex 中注册所选项目和聊天？Codex 将获得所列文件夹的访问权限。新建文件夹为空。",
+  "projects.import.notice": "是否备份本地配置、创建缺失的文件夹并在 Codex 中注册所选项目和聊天？Codex 将获得所列文件夹的访问权限。新建文件夹为空。",
+  "projects.import.indexing_help": "请关闭 Codex，然后打开 Codex 聊天列表。选择“准备重建聊天列表”，再选择“请 Codex 重建”。启动 Codex，等待聊天出现。关闭 Codex，再次打开“导入项目”并刷新。",
   "projects.import.done": "已导入所选项目。请打开 Codex 检查侧边栏。备份已保存至 {path}",
   "projects.import.CREATE_DIRECTORY": "创建文件夹",
   "projects.import.EXISTS": "文件夹已存在",
@@ -572,7 +574,7 @@
     "other": "重建聊天列表后，Codex 仍未列出 {count} 个聊天文件。文件都在，没有丢失任何内容。"
   },
   "sync.note.codex_does_not_list": {
-    "other": "Codex 不显示带过来的 {count} 个聊天：它的聊天列表里没有对应的记录。当你可以让 Codex 保持打开几分钟时，可以在“恢复”页请它重建聊天列表。"
+    "other": "本机有 {count} 个聊天文件尚未列入 Codex 的聊天列表。当你可以让 Codex 保持打开几分钟时，可以在“恢复”页请它重建聊天列表。"
   },
   "sync.note.new_chats_in_cloud": {
     "other": "有 {count} 个对本机而言是新的聊天留在了云端副本中：加载新对话已关闭（「设置」→「同步」→「来自另一台机器的新对话」）。"
@@ -1012,7 +1014,7 @@
   "recovery.codex.rebuild.prepared": "重建会遍历所有聊天文件：{count} 个文件，{megabytes} MB。下次启动时，Codex 要处理完全部文件才会打开，因此在聊天出现之前请不要关闭它。如果它显示“无法加载组织设置”，请回到这里检查 Codex。",
   "recovery.codex.rebuild.nothing": "Codex 已列出所有聊天文件，无需重建。",
   "recovery.codex.rebuild.confirm": "下次启动时，Codex 会重建整个聊天列表（{count} 个文件，{megabytes} MB）。在聊天出现之前请不要关闭它。现在 Codex 必须处于关闭状态；写入前会先备份数据库。\n\n计划 {plan_id}",
-  "recovery.codex.rebuild.done": "已请求。启动 Codex，并在聊天出现之前保持打开。",
+  "recovery.codex.rebuild.done": "请启动 Codex，等待聊天出现。如果有项目正在等待这些聊天，请关闭 Codex，然后前往“项目 → 导入项目”并刷新。",
   "codex.finding.CATALOGUE_REBUILD_STUCK": "Codex 无法启动：聊天列表的重建（{chats} 个聊天文件，{megabytes} MB）中途被中断，且没有进程在继续。“修复”会将其设回“已完成”。",
   "codex.finding.CATALOGUE_REBUILD_PENDING": "下次启动时 Codex 会重建聊天列表（{chats} 个聊天文件，{megabytes} MB）：在聊天出现之前请保持打开。也可以用“修复”跳过这次重建。",
   "codex.finding.CATALOGUE_STATUS_MISSING": "Codex 的聊天列表中没有重建状态；Codex 会自行写入。“修复”无需处理。",
