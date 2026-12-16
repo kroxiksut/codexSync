@@ -40,7 +40,26 @@ class AuditTests(fixtures._Workspace):
             change(home / reg.GLOBAL, "INSERT OR REPLACE INTO settings VALUES ('global',?,?)",
                    (key,json.dumps(value)))
 
-    def paired_import(self):
+    def test_dry_run_omits_assignment_warning_when_chat_is_visible_by_folder(self):
+        source, _ = self.machine_with_catalog("Laptop")
+        target, home = self.machine_with_catalog(assigned=False)
+        self.publish(source)
+        project = reg.read(home, strict=True).projects["shared"]
+        db = home / "state_5.sqlite"
+        path = self.session(home, fixtures.TID)
+        history = path.rename(path.with_name(f"rollout-2026-09-27T10-00-00-{fixtures.TID}.jsonl"))
+        change(db, "ALTER TABLE threads ADD COLUMN cwd TEXT")
+        change(db, "UPDATE threads SET rollout_path=?,cwd=?", (str(history), project["rootPaths"][0]))
+        before = reg.stamp(home)
+        result = app.summarize_full_sync(app.preview_full_sync(target))
+        self.assertFalse(any("ASSIGN_IN_CODEX" in item for item in result.project_review))
+        self.assertEqual(before, reg.stamp(home))
+        self.assertNotIn(fixtures.TID, reg.read(home, strict=True).bindings)
+        change(db, "UPDATE threads SET cwd=?", (str(self.root / "unrelated"),))
+        result = app.summarize_full_sync(app.preview_full_sync(target))
+        self.assertTrue(any("ASSIGN_IN_CODEX" in item for item in result.project_review))
+
+    def paired_import(self, *, shared_import_root=False):
         source, origin = self.machine_with_catalog()
         target, home = self.machine_with_catalog("Laptop", assigned=False)
         shared = self.root / "shared-root"
@@ -56,6 +75,11 @@ class AuditTests(fixtures._Workspace):
             change(origin / "state_5.sqlite", "INSERT INTO projects VALUES (?,?,?)", (key, f"New {index}", index+1))
             change(origin / "state_5.sqlite", "INSERT INTO project_roots VALUES (?,?,0)",
                    (key, str(self.root / f"destination-{index}")))
+            if shared_import_root:
+                change(origin / "state_5.sqlite", "INSERT INTO project_roots VALUES (?,?,1)",
+                       (key, str(self.root / "shared-incoming")))
+                change(origin / "state_5.sqlite", "INSERT INTO project_roots VALUES (?,?,2)",
+                       (key, str(shared)))
         change(origin / "state_5.sqlite", "UPDATE threads SET project_id=?", (keys[0],))
         second = "44444444-4444-4444-8444-444444444444"
         for directory in (origin, home):
@@ -79,6 +103,17 @@ class AuditTests(fixtures._Workspace):
         plan = app.preview_project_import(target)
         self.assertEqual([item.project_key for item in plan.projects if item.ready], keys)
         return target, home, plan, keys, second
+
+    def test_import_registers_declared_shared_folders_on_all_projects(self):
+        target, home, plan, keys, second = self.paired_import(shared_import_root=True)
+        app.apply_project_import(target, plan.source, plan.plan_id)
+        view = reg.read(home, strict=True)
+        shared_incoming = self.root / "shared-incoming"
+        self.assertTrue(shared_incoming.is_dir())
+        for key in keys:
+            self.assertIn(str(shared_incoming), view.projects[key]["rootPaths"])
+            self.assertIn(str(self.root / "shared-root"), view.projects[key]["rootPaths"])
+        self.assertEqual(view.bindings[second], keys[0])
 
     def test_confirmed_import_cancel_and_dry_run_leave_the_profile_untouched(self):
         from codexsync import cli
@@ -162,6 +197,23 @@ class AuditTests(fixtures._Workspace):
         change(home / "state_5.sqlite","UPDATE project_idempotency_keys SET project_id='orphan'")
         with self.assertRaises(FailSafeError):
             app.sync_projects(cfg)
+
+    def test_removed_empty_project_leaves_import_metadata_but_does_not_block_a_dry_run(self):
+        cfg, home = self.machine_with_catalog()
+        db = home / "state_5.sqlite"
+        change(db, "INSERT INTO project_idempotency_keys VALUES ('removed', 'old-id')")
+        mapping = {"local:" + str(home): {"shared": "Desktop", "removed": "old-id"}}
+        change(home / reg.GLOBAL, "UPDATE settings SET value=? WHERE key=?", (json.dumps(mapping), reg.HOST_MAP))
+        before = reg.stamp(home)
+        for strict in (True, False):
+            view = reg.read(home, strict=strict)
+            self.assertEqual(set(view.projects), {"shared"})
+            self.assertEqual(view.removed_import_keys, {"removed"})
+        app.preview_full_sync(cfg)
+        self.assertEqual(before, reg.stamp(home))
+        change(db, "UPDATE threads SET project_id='old-id'")
+        with self.assertRaisesRegex(FailSafeError, "orphan chat binding"):
+            reg.read(home, strict=True)
 
     def test_apply_stops_before_chats_when_onedrive_delivers_half_a_list(self):
         cfg,_ = self.machine_with_catalog()

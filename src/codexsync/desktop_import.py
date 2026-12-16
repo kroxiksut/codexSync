@@ -11,7 +11,7 @@ from pathlib import Path
 from . import native_registry as native
 from .exceptions import FailSafeError
 from .native_registry import require
-from .project_import import _inspect_root
+from .project_import import SATISFIED, _inspect_root
 from .project_sync import root_key
 
 ORDER = "unified-sidebar-project-order-v1"
@@ -68,7 +68,7 @@ def _write(db, home, items):
             require(token not in sidebar, "Stale sidebar entry")
             sidebar.append(token)
         for chat in item.chats:
-            if chat.status == "ALREADY_ASSIGNED":
+            if chat.status in SATISFIED:
                 continue
             tid = chat.thread_id
             require(chat.status == "READY" and assignments.get(tid) is None

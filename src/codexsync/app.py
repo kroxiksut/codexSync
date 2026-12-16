@@ -1255,7 +1255,7 @@ def _folder_exists(root: str) -> bool:
 
 def preview_project_import(config_path: Path, *, source_machine: str | None = None):
     """Preview imports of one peer's SQLite projects without starting Codex."""
-    from .project_import import build_import_preview, usable_indexed_histories
+    from .project_import import build_import_preview, indexed_history_folders
 
     cfg = load_config(config_path)
     machine = _handoff_machine(cfg)
@@ -1277,13 +1277,14 @@ def preview_project_import(config_path: Path, *, source_machine: str | None = No
     mapper = _root_mapper(cfg, machine)
     # Validate the publication before treating its roots and bindings as a proposal.
     native.preview(view, board, machine, mapper)
-    histories = usable_indexed_histories(local_dir, peer.bindings.keys())
+    histories = indexed_history_folders(local_dir, peer.bindings.keys())
     protected = tuple(path for path in (
         local_dir, cfg.paths.cloud_root_dir, cfg.paths.backup_dir, cfg.paths.temp_dir,
         cfg.state_backup.root_dir, cfg.guardian.root_dir, cfg.semantic.root_dir, directory,
     ) if path is not None)
     plan = build_import_preview(
         machine, view, peer, mapper, usable_histories=histories, protected_roots=protected,
+        indexed_folders=histories,
         volatile=start_state is not ProcessState.STOPPED,
     )
     if (
@@ -1346,7 +1347,8 @@ def apply_project_import(config_path: Path, source_machine: str, confirm_plan: s
         view = native.read(home, strict=True)
         for item in items:
             if item.project_key not in view.projects or any(
-                view.bindings.get(chat.thread_id) != item.project_key for chat in item.chats
+                view.bindings.get(chat.thread_id) != item.project_key
+                for chat in item.chats if chat.status != "VISIBLE_BY_FOLDER"
             ):
                 raise FailSafeError(f"Import verification failed. Backup saved to {backup.path}")
     return backup.path
@@ -1393,6 +1395,15 @@ def sync_projects(
             raise FailSafeError("Registry changed while scanning")
         view = native.read(local_dir, strict=cfg.sync.require_sqlite_registry, publishing=True)
         plan, notes = native.preview(view, board, machine, _root_mapper(cfg, machine))
+        pending_assignments = {tid for _, tid, _, status in notes if status == "ASSIGN_IN_CODEX"}
+        if pending_assignments:
+            from .project_import import indexed_history_folders, visible_projects_by_folder
+
+            visible = visible_projects_by_folder(view, indexed_history_folders(local_dir, pending_assignments))
+            notes = tuple(
+                (peer, tid, name, status) for peer, tid, name, status in notes
+                if status != "ASSIGN_IN_CODEX" or visible.get(tid) != board.publications[peer].bindings[tid]
+            )
         if not planned_here and applying and plan.plan_id != confirm_plan:
             raise ConfigError("Changed SQLite registry; preview the project plan again")
         published = False

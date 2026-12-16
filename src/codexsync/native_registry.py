@@ -169,14 +169,15 @@ def read(root, *, strict=False, host_root=None, publishing=False):
         )
         before = stamp(root)
         with reader(root / GLOBAL) as settings, reader(root / "state_5.sqlite") as db:
-            desktop = {}
+            raw_desktop = {}
             for key, value in settings.execute(
                 "SELECT key,value FROM settings WHERE scope='global' AND key IN (?,?,?,?)",
                 (HOST_MAP, "local-projects", "project-order", "thread-project-assignments"),
             ):
-                require(key not in desktop, "duplicate desktop setting")
-                if strict or key == HOST_MAP:
-                    desktop[key] = json.loads(value, object_pairs_hook=_pairs)
+                require(key not in raw_desktop, "duplicate desktop setting")
+                raw_desktop[key] = value
+            desktop = {key: json.loads(value, object_pairs_hook=_pairs)
+                       for key, value in raw_desktop.items() if strict or key == HOST_MAP}
             hosts = desktop.get(HOST_MAP, {})
             require(isinstance(hosts, dict), "invalid host map")
             host_path = root_key(str((host_root or root).absolute()))
@@ -216,12 +217,22 @@ def read(root, *, strict=False, host_root=None, publishing=False):
                 require(key not in projects and mapping.get(key, pid) == pid, "duplicate portable id")
                 ids[pid] = key
                 projects[key] = {"id": key, "name": name, "rootPaths": list(roots.get(pid, {}).values())}
-            require(keys.keys() <= ids.keys(), "orphan import key")
+            orphan_ids = keys.keys() - ids.keys()
+            if orphan_ids:
+                # Desktop retains both the idempotency key and host mapping
+                # after deleting a project. Require the exact pair and verify
+                # the remaining desktop catalogue before ignoring it.
+                require(all(pid in reverse and keys[pid] == {reverse[pid]} for pid in orphan_ids),
+                        "orphan import key")
+                if not strict:
+                    desktop = {key: json.loads(value, object_pairs_hook=_pairs)
+                               for key, value in raw_desktop.items()}
+                mapping = {key: pid for key, pid in mapping.items() if pid not in orphan_ids}
             require(all(mapping.get(k, pid) == pid for pid, ks in keys.items() for k in ks),
                     "import key conflicts with host map")
             if publishing and projects:
                 require(bool(mapping), "missing local desktop mapping, publication refused")
-            if strict:
+            if strict or orphan_ids:
                 order = validate_desktop(desktop, projects, ids, mapping)
                 projects = {key:projects[key] for key in order}
             require(roots.keys() <= ids.keys(), "orphan project root")
@@ -234,7 +245,7 @@ def read(root, *, strict=False, host_root=None, publishing=False):
                     bindings[tid] = ids[pid]
             desktop_only = set()
             pending_unindexed = set()
-            if strict:
+            if strict or orphan_ids:
                 pending = _pending_desktop_assignments(settings, host_path)
                 assignments = desktop.get("thread-project-assignments", {})
                 require(isinstance(assignments, dict), "invalid desktop assignments")
@@ -258,7 +269,8 @@ def read(root, *, strict=False, host_root=None, publishing=False):
                     require(expected in projects and bindings.get(tid) == expected,
                             "desktop binding disagrees with threads.project_id for " + tid)
         require(before == stamp(root), "database changed during read")
-        return View(projects, bindings, seen, ids, desktop_only, pending_unindexed)
+        return View(projects, bindings, seen, ids, desktop_only, pending_unindexed,
+                    {reverse[pid] for pid in orphan_ids})
     except (OSError, sqlite3.Error, ValueError, TypeError, RecursionError) as exc:
         raise FailSafeError("Cannot read SQLite project registry: " + str(exc)) from exc
 
@@ -271,6 +283,7 @@ class View:
     ids: dict
     desktop_only: set[str] = field(default_factory=set)
     pending_unindexed: set[str] = field(default_factory=set)
+    removed_import_keys: set[str] = field(default_factory=set)
 
     def state(self):
         return {

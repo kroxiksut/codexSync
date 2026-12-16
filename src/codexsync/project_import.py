@@ -10,12 +10,15 @@ from pathlib import Path
 import stat
 
 from . import native_registry as native
+from .chat_directory import ProjectView, _derive
 from .config import _paths_overlap
 from .fs_links import is_link
 from .jsonl_codec import is_branch_file, logical_name, unsupported_container
 from .project_sync import Publication, RootMappingAmbiguous, RootNotPlaced, root_key
 from .sqlite_audit import _strip_extended_prefix
 from .thread_catalogue import CHAT_FOLDERS, chat_file_id
+
+SATISFIED = {"ALREADY_ASSIGNED", "VISIBLE_BY_FOLDER"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +48,7 @@ class ImportProject:
         return (
             not self.codes
             and all(root.status in {"EXISTS", "CREATE_DIRECTORY"} for root in self.roots)
-            and all(chat.status in {"ALREADY_ASSIGNED", "READY"} for chat in self.chats)
+            and all(chat.status in SATISFIED or chat.status == "READY" for chat in self.chats)
         )
 
 
@@ -107,7 +110,22 @@ def _map_roots(
     return tuple(roots), tuple(anchors)
 
 
-def _chat_status(view: native.View, wanted: str, tid: str, usable: Collection[str]) -> str:
+def visible_projects_by_folder(view: native.View, indexed_folders: dict[str, str]) -> dict[str, str]:
+    projects = {
+        key: ProjectView(key, item["name"], tuple(map(root_key, item["rootPaths"])))
+        for key, item in view.projects.items()
+    }
+    visible = {}
+    for tid, cwd in indexed_folders.items():
+        if cwd and tid not in view.bindings:
+            project, _ = _derive(root_key(cwd), projects)
+            if project is not None:
+                visible[tid] = project
+    return visible
+
+
+def _chat_status(view: native.View, wanted: str, tid: str, usable: Collection[str],
+                 visible: dict[str, str]) -> str:
     bound = view.bindings.get(tid)
     if bound is not None and bound != wanted:
         return "DIFFERENT_PROJECT"
@@ -115,25 +133,32 @@ def _chat_status(view: native.View, wanted: str, tid: str, usable: Collection[st
         return "WAITING_FOR_INDEX"
     if tid not in usable:
         return "MISSING_HISTORY"
-    return "ALREADY_ASSIGNED" if bound == wanted else "READY"
+    if bound == wanted:
+        return "ALREADY_ASSIGNED"
+    if visible.get(tid) == wanted:
+        return "VISIBLE_BY_FOLDER"
+    return "READY"
 
 
 def build_import_preview(
     machine: str, view: native.View, peer: Publication, mapper: Callable[[str, str], str],
     *, usable_histories: Collection[str], protected_roots: tuple[Path, ...], volatile: bool = False,
+    indexed_folders: dict[str, str] | None = None,
 ) -> ProjectImportPreview:
     """Keep ambiguous roots and conflicting assignments visible in the proposal."""
     mapped = {
         key: _map_roots(peer.machine, item["rootPaths"], mapper, protected_roots)
         for key, item in peer.projects.items()
     }
-    used = Counter(
-        root_key(root.destination)
-        for roots, _ in mapped.values() for root in roots if root.destination is not None
-    )
+    source_owners: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    for key, (roots, _) in mapped.items():
+        for root in roots:
+            if root.destination is not None:
+                source_owners[root_key(root.destination)][root_key(root.source)].add(key)
     peer_names = Counter(item["name"].casefold() for item in peer.projects.values())
     existing_roots: dict[str, set[str]] = defaultdict(set)
     existing_names: dict[str, set[str]] = defaultdict(set)
+    visible = visible_projects_by_folder(view, indexed_folders or {})
     for key, item in view.projects.items():
         existing_names[item["name"].casefold()].add(key)
         for root in item["rootPaths"]:
@@ -145,24 +170,32 @@ def build_import_preview(
         mine = view.projects.get(key)
         destinations = [root_key(root.destination) for root in roots if root.destination is not None]
         codes = []
+        if key in view.removed_import_keys:
+            codes.append("PROJECT_REMOVED_LOCALLY")
         if not roots:
             codes.append("NO_ROOT")
         if mine and destinations != [root_key(path) for path in mine["rootPaths"]]:
             codes.append("LOCAL_ROOTS_DIFFER")
-        if any(existing_roots.get(path, set()) - {key} for path in destinations):
+        if mine is None and any(
+            existing_roots.get(root_key(root.destination), set())
+            - source_owners[root_key(root.destination)][root_key(root.source)]
+            for root in roots if root.destination is not None
+        ):
             codes.append("LOCAL_PROJECT_COLLISION")
         if mine is None and existing_names.get(item["name"].casefold()):
             codes.append("LOCAL_NAME_COLLISION")
         if mine is None and peer_names[item["name"].casefold()] > 1:
             codes.append("PEER_NAME_COLLISION")
-        if any(used[path] > 1 for path in destinations):
+        if mine is None and (len(set(destinations)) != len(destinations) or any(
+            len(source_owners[path]) > 1 for path in destinations
+        )):
             codes.append("SHARED_DESTINATION")
         chats = tuple(
-            ImportChat(tid, _chat_status(view, key, tid, usable_histories))
+            ImportChat(tid, _chat_status(view, key, tid, usable_histories, visible))
             for tid, binding in sorted(peer.bindings.items()) if binding == key
         )
         if mine and not codes and all(root.status == "EXISTS" for root in roots) and all(
-            chat.status == "ALREADY_ASSIGNED" for chat in chats
+            chat.status in SATISFIED for chat in chats
         ):
             continue
         items.append(ImportProject(key, item["name"], mine is None, roots, chats, tuple(codes)))
@@ -174,13 +207,20 @@ def build_import_preview(
 
 
 def usable_indexed_histories(root: Path, wanted: Collection[str]) -> set[str]:
+    return set(indexed_history_folders(root, wanted))
+
+
+def indexed_history_folders(root: Path, wanted: Collection[str]) -> dict[str, str]:
     """An indexed thread without its local history is not ready to assign."""
     if not wanted:
-        return set()
+        return {}
     root = root.resolve()
-    result = set()
+    result = {}
     with native.reader(root / "state_5.sqlite") as db:
-        for tid, rollout in db.execute("SELECT id, rollout_path FROM threads"):
+        has_cwd = any(row[1] == "cwd" for row in db.execute("PRAGMA table_info(threads)"))
+        folder = "CASE WHEN archived = 0 THEN cwd END" if has_cwd else "NULL"
+        query = f"SELECT id, rollout_path, {folder} FROM threads"
+        for tid, rollout, cwd in db.execute(query):
             if tid not in wanted or not isinstance(rollout, str):
                 continue
             path = Path(_strip_extended_prefix(rollout))
@@ -196,7 +236,19 @@ def usable_indexed_histories(root: Path, wanted: Collection[str]) -> set[str]:
             # The catalogue may name the plain rollout while the retained
             # history uses a supported compressed extension.
             if _has_local_history(path, root):
-                result.add(tid)
+                result[tid] = cwd if isinstance(cwd, str) else ""
+    if native.active(root):
+        with native.reader(root / native.GLOBAL) as db:
+            for key, raw in db.execute(
+                """SELECT key,value FROM settings WHERE scope='global'
+                   AND key IN ('projectless-thread-ids','thread-project-assignments')"""
+            ):
+                entries = json.loads(raw, object_pairs_hook=native._pairs)
+                expected = list if key == "projectless-thread-ids" else dict
+                native.require(isinstance(entries, expected), f"invalid {key}")
+                for tid in entries:
+                    if tid in result:
+                        result[tid] = ""
     return result
 
 

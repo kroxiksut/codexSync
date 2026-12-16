@@ -61,15 +61,50 @@ class ProjectImportPreviewTests(unittest.TestCase):
 
     def test_preview_never_proposes_a_private_or_other_projects_root(self):
         self.peer.projects["incoming"]["rootPaths"] = [str(self.state / "sensitive")]
-        self.peer.projects["empty"]["rootPaths"] = [str(self.present)]
-        items = {item.project_key: item for item in self.preview().projects}
+        self.peer.projects["empty"]["rootPaths"] = [str(self.missing)]
+        plan = build_import_preview(
+            "Laptop", self.local, self.peer,
+            lambda peer, root: str(self.present) if root == str(self.missing) else root,
+            usable_histories={"bound"}, protected_roots=(self.state,),
+        )
+        items = {item.project_key: item for item in plan.projects}
         self.assertEqual(items["incoming"].roots[0].status, "UNSAFE_DESTINATION")
         self.assertIn("LOCAL_PROJECT_COLLISION", items["empty"].codes)
+        self.assertIn("SHARED_DESTINATION", items["empty"].codes)
+
+    def test_import_preserves_a_folder_shared_by_projects_on_the_source(self):
+        self.peer.projects["empty"]["rootPaths"] = [str(self.present)]
+        item = next(item for item in self.preview().projects if item.project_key == "empty")
+        self.assertTrue(item.ready, item.codes)
+
+    def test_shared_source_folder_is_allowed_for_two_new_projects(self):
+        self.peer.projects["empty"]["rootPaths"] = [str(self.missing)]
+        self.peer.bindings.clear()
+        self.peer.bindings["bound"] = "existing"
+        items = {item.project_key: item for item in self.preview().projects}
+        self.assertTrue(items["empty"].ready, items["empty"].codes)
+        self.assertTrue(items["incoming"].ready, items["incoming"].codes)
 
     def test_changed_folder_state_changes_the_plan_id(self):
         preview = self.preview()
         self.missing.mkdir(parents=True)
         self.assertNotEqual(self.preview().plan_id, preview.plan_id)
+
+    def test_existing_project_with_visible_chats_and_shared_secondary_root_is_not_offered(self):
+        project = self.local.projects["existing"]
+        second = self.root / "shared"
+        second.mkdir()
+        project["rootPaths"].append(str(second))
+        self.peer.projects["existing"]["rootPaths"] = list(project["rootPaths"])
+        self.local.projects["other"] = {"name": "Other", "rootPaths": [str(second)]}
+        self.local.seen.add("visible")
+        self.peer.bindings["visible"] = "existing"
+        plan = build_import_preview(
+            "Laptop", self.local, self.peer, lambda peer, root: root,
+            usable_histories={"bound", "visible"}, protected_roots=(self.state,),
+            indexed_folders={"visible": str(self.present)},
+        )
+        self.assertNotIn("existing", {item.project_key for item in plan.projects})
 
     def test_existing_project_with_same_name_but_different_identity_needs_review(self):
         self.peer.projects["incoming"]["name"] = "existing"
