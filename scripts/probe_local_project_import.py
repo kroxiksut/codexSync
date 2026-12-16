@@ -311,6 +311,41 @@ def run_desktop_catalogue_probe():
         raise AssertionError("The strict reader accepted a backend-only project")
 
 
+def run_paired_import_probe():
+    from uuid import uuid4
+    from codexsync.desktop_import import commit
+    from codexsync.project_import import ImportChat, ImportProject, ImportRoot
+
+    home, roots = setup("paired-import")
+    files = synthetic_files(home, roots[0])
+    histories = [file.read_bytes() for file in files]
+    with Server(home, roots[0]) as server:
+        for tid in ids:
+            server.request("thread/read", {"threadId": tid, "includeTurns": True})
+    db = sqlite3.connect(home / native.GLOBAL)
+    try:
+        db.execute("CREATE TABLE settings(scope TEXT,key TEXT,value TEXT,PRIMARY KEY(scope,key)) WITHOUT ROWID")
+        db.execute("INSERT INTO settings VALUES ('electron-owner-atoms:test','unified-sidebar-project-order-v1','[]')")
+        db.commit()
+    finally:
+        db.close()
+    items = [
+        ImportProject(str(uuid4()), name, True, (ImportRoot(str(path), str(path), "EXISTS"),),
+                      tuple(ImportChat(tid, "READY") for tid in chats), ())
+        for name, path, chats in [("Populated", roots[0], ids), ("Empty", roots[1], [])]
+    ]
+    commit(home, items, lambda: None, native.stamp(home))
+    view = native.read(home, strict=True)
+    with Server(home, roots[0]) as server:
+        projects = server.request("project/list", {})["data"]
+        assert {p["name"] for p in projects} == {"Populated", "Empty"}
+        for project in projects:
+            verify(server, project, ids if project["name"] == "Populated" else [])
+    assert native.read(home, strict=True) == view
+    assert histories == [file.read_bytes() for file in files]
+    print("Paired import survived App Server restart with original histories.")
+
+
 def main():
     global root, executable
     parser = argparse.ArgumentParser(description=__doc__)
@@ -327,6 +362,7 @@ def main():
     run_confirmation_probe()
     run_archived_and_late_probe()
     run_desktop_catalogue_probe()
+    run_paired_import_probe()
 
 
 if __name__ == "__main__":
