@@ -1343,6 +1343,29 @@ def apply_project_import(config_path: Path, source_machine: str, confirm_plan: s
     LOG.info("Pre-import backup saved to %s", backup.path)
     with OperationLock(cfg.paths.temp_dir, state_root=home, machine_id=_handoff_machine(cfg),
                        family="project-import"):
+        from .exceptions import RecoveryPendingError
+        from .mutation_journal import proven_foreign
+
+        machine = _handoff_machine(cfg)
+        journals = JournalStore(cfg.paths.temp_dir)
+        journals.close_abandoned(machine)
+        pending = [
+            journal for journal in journals.non_terminal()
+            if not proven_foreign(journal, machine)
+        ]
+        if pending:
+            blocker = pending[0]
+            owner = blocker.machine_id or "not recorded"
+            raise RecoveryPendingError(
+                f"Recovery is required for an earlier mutation operation ({blocker.operation_id}, "
+                f"{blocker.family}, {blocker.state.value}, machine: {owner}). "
+                f"Run `recover list` or `recover inspect {blocker.operation_id}`, "
+                "then `recover resume` or `recover rollback`.",
+                operation_id=blocker.operation_id,
+                family=blocker.family,
+                state=blocker.state.value,
+                machine=blocker.machine_id,
+            )
         items = confirmed()
         commit(home, items, lambda: gate.require(OperationKind.PROJECT_SYNC, final=True), before)
         view = native.read(home, strict=True)
