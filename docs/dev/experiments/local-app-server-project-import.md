@@ -1,5 +1,37 @@
 # Local App Server project import experiment
 
+## Confirmed paired import
+
+In the window, open **Projects → Import projects** on the receiving
+computer. A successful interactive full sync also offers this dialog when
+the registry reports projects or assignments to review. Choose a source,
+inspect each folder and chat, and uncheck projects to leave for later.
+Projects with conflicts or missing histories cannot be selected. If Codex
+is open, close it and choose **Refresh** to get a new plan.
+
+Choose **Import selected** and confirm the displayed changes. The window
+shows the backup location and refreshes the project list after success.
+Use **Later** to dismiss the proposal. Reopen it from Projects at any time.
+Scheduled jobs never confirm imports on the user's behalf.
+
+With Codex closed on the receiving PC, run
+`python -m codexsync -c <config> projects import --source-machine <peer>`.
+Use `--dry-run` for a preview. Review every READY project and folder before
+answering yes. Each folder gives Codex access to its contents. New folders
+start empty. Projects marked REVIEW_REQUIRED stay pending.
+
+This experimental command backs up the local profile and adds project IDs,
+roots, chat assignments and sidebar entries in one SQLite transaction. It
+temporarily switches the main database from WAL to rollback journaling for
+the multi-file commit. It requires one identifiable sidebar order and a
+desktop database in DELETE journal mode. Ordinary sync stays read-only for
+project records. An interrupted process can leave empty folders or the main
+database in rollback mode. Check the preview and backup before retrying.
+
+The paired probe passed with two original histories and an empty project
+on App Server 0.177.4. The Desktop catalogue in that probe is synthetic.
+Actual sidebar visibility after a Desktop restart remains unverified.
+
 ## Scope
 
 Tested on 2026-12-15 with Windows 10 build 19045 and Codex CLI 0.177.4.
@@ -71,6 +103,21 @@ after the previous reader had refused its recycled WAL.
 
 ## Desktop acceptance test
 
+### Two-machine pilot
+
+On 2026-12-15 both Windows machines passed preflight without failures.
+A chat in an existing project went from Desktop to Laptop, and a new
+message in the same chat went back to Desktop under the same thread ID.
+On Laptop the proposal included a project with one chat and an empty
+project from Desktop. The proposal identified destination directories to
+create. The subsequent full sync reported zero added projects and two
+chats whose project was not registered locally. The receiving sidebar
+did not show either project.
+The history handoff passed. The desktop import acceptance case remains
+open. The read-only preview did not perform a project import.
+
+### Isolated desktop acceptance
+
 The App Server probe produced no `.codex-global-state.json` or
 `.codex-global-state.sqlite` in the synthetic destination. Successful API
 reads and restarts verify backend persistence. When the fixture starts
@@ -89,3 +136,13 @@ remain duplicate-free after a repeated transfer. Also verify the actual
 working folder when continuing a transferred chat. Keep the existing SQLite
 write constraints and project registry gates until that evidence exists.
 These findings do not enable any production import.
+
+## Supported desktop entry points
+
+The [desktop deep links](https://learn.chatgpt.com/docs/app/commands) can
+open a local chat or start one with a working folder. They do not expose
+project registration or assignment of existing local chats.
+[Desktop handoff](https://learn.chatgpt.com/docs/remote-connections) requires
+a matching saved project on the destination. The [desktop importer](https://learn.chatgpt.com/docs/import)
+describes sources from other agents and does not provide a Codex-to-Codex
+project format. None of these entry points completes the two-machine pilot.
