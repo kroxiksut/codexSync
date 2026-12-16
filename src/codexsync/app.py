@@ -264,6 +264,7 @@ from .thread_catalogue import (
     build_refresh_plan,
     database_fingerprint,
     find_unnamed_chat_files,
+    count_unlisted_chats,
     read_backfill_row,
     read_backfill_status,
     read_snapshot_backfill_row,
@@ -4392,6 +4393,7 @@ def run_handoff(
         1 for item in plan.items
         if item.action is TransferAction.FAST_FORWARD_LOCAL and NEW_CHAT_SAME_PATH in item.codes
     )
+    unlisted_chats = count_unlisted_chats(state_dir, catalogue.plan.unnamed) if catalogue else 0
     return HandoffResult(
         machine=machine,
         source=source,
@@ -4405,14 +4407,14 @@ def run_handoff(
         # Codex has a rebuild of its own pending: it walks the files on its
         # next start. Nothing of this run asked for it (D-032).
         chats_codex_will_list=(
-            len(catalogue.plan.unnamed)
+            unlisted_chats
             if catalogue and catalogue.plan.status is RefreshStatus.ALREADY_PENDING else 0
         ),
         chats_codex_does_not_list=(
-            len(catalogue.plan.unnamed) if catalogue and catalogue.plan.status is RefreshStatus.NEEDED else 0
+            unlisted_chats if catalogue and catalogue.plan.status is RefreshStatus.NEEDED else 0
         ),
         chats_codex_ignores=(
-            len(catalogue.plan.unnamed)
+            unlisted_chats
             if catalogue and catalogue.plan.status is RefreshStatus.ALREADY_ASKED else 0
         ),
         chats_archived=archive.plan.archived if archive and archive.written else 0,

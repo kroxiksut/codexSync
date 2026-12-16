@@ -145,6 +145,30 @@ def unnamed_digest(unnamed: tuple[str, ...]) -> str:
     return hashlib.sha256("\n".join(unnamed).encode("utf-8")).hexdigest()
 
 
+def count_unlisted_chats(root: Path, unnamed: tuple[str, ...]) -> int:
+    """Count distinct conversations, excluding only confirmed agent subthreads."""
+    chats = set()
+    for relative in unnamed:
+        path = root / relative
+        tid = chat_file_id(path.name)
+        if tid is None:
+            continue
+        try:
+            with path.open("rb") as stream:
+                record = json.loads(stream.readline(64 * 1024))
+            meta = record.get("payload") if isinstance(record, dict) and record.get("type") == "session_meta" else None
+            if isinstance(meta, dict) and meta.get("id") == tid:
+                source = meta.get("source")
+                if meta.get("parent_thread_id") or meta.get("thread_source") == "subagent" or (
+                    isinstance(source, dict) and "subagent" in source
+                ):
+                    continue
+        except (OSError, ValueError):
+            pass
+        chats.add(tid)
+    return len(chats)
+
+
 def database_fingerprint(database: Path) -> str:
     """SHA-256 over the database and whichever of its sidecars exist."""
     digest = hashlib.sha256()

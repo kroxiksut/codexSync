@@ -77,6 +77,22 @@ def catalogue(root: Path, rows: dict[str, Path], *, status: str | None = BACKFIL
     return database
 
 
+class CatalogueSummaryTests(_Workspace):
+    def test_summary_excludes_subagent_rollouts_and_counts_each_chat_once(self):
+        from codexsync.thread_catalogue import count_unlisted_chats
+
+        _, root = self.machine("desktop")
+        plain = chat(root, NEW)
+        duplicate = chat(root, NEW, archived=True)
+        child = chat(root, MOVED)
+        child.write_text(json.dumps({
+            "type": "session_meta",
+            "payload": {"id": MOVED, "source": {"subagent": {"thread_spawn": {"parent_thread_id": NEW}}}},
+        }) + "\n", encoding="utf-8")
+        paths = tuple(path.relative_to(root).as_posix() for path in (plain, duplicate, child))
+        self.assertEqual(count_unlisted_chats(root, paths), 1)
+
+
 def backfill_row(database: Path) -> tuple:
     connection = sqlite3.connect(database)
     try:
