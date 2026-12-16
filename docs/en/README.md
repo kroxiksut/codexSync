@@ -35,10 +35,10 @@ an error.
 2. **Reading is always allowed.** `doctor`, `plan`, every `scan`, `chats` and
    Guardian run whether Codex is open or not. A result taken while Codex is open
    is marked `volatile` and cannot be reused by a write.
-3. **A write runs only with Codex closed, and always the same way:** a lock
-   nobody else can take, a durable journal, a verified backup of everything that
-   will be replaced, a final process check right before the commit, staging on
-   the same volume, an atomic replace, then `COMMITTED`.
+3. **A write to live Codex state runs only with Codex closed.** Ordinary sync
+   uses a lock, journal, verified backup and a final process check. Confirmed
+   SQLite project import backs up the local profile and updates the paired
+   catalogues together in a transaction.
 4. **Anything ambiguous stops** instead of guessing, with an
    [exit code](CLI.md#exit-codes) that says which kind of stop it was.
 
@@ -87,6 +87,24 @@ git clone https://github.com/kroxiksut/codexSync
 cd codexSync
 pip install -e ".[gui]"
 ```
+
+### Build the Windows executable
+
+Use the checkout containing the changes you want to run. From the repository
+root, run these commands on a Windows machine with Python 3.11 or newer:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e '.[gui,zstd]' pyinstaller
+.\.venv\Scripts\python.exe -m PyInstaller --clean --noconfirm codexsync-gui.spec
+```
+
+The resulting `dist\codexsync-gui.exe` runs without Python on a receiving PC
+of the same architecture. For an existing installation in
+`C:\Program Files\CodexSync`, close CodexSync and replace the executable
+at that path from an administrator PowerShell. Launch it normally with the
+existing configuration. A Start shortcut or scheduled task pointing to the
+same executable path continues to work.
 
 ### On Linux
 
@@ -220,10 +238,9 @@ Every command and its options are in [the command line](CLI.md); the file
 - **Plan, then confirm by id.** Every command that writes shows a plan or a dry
   run first and applies only the exact plan id you quote back. If anything
   changed in between, the id no longer matches and nothing is written.
-- **Codex's own files, and a narrow boundary in them.** codexSync uses no Codex
-  API, reads no tokens, never terminates Codex by force, and its only edits to
-  Codex's SQLite are the three listed under
-  [what it does not do](#what-it-does-not-do).
+- **Codex's own files, and a narrow boundary in them.** Production sync uses
+  local files, leaves sign-in tokens alone and never terminates Codex by force.
+  [SQLite write rules](#what-it-does-not-do).
 - **Zero runtime dependencies** in the core and the command line.
 
 ## Handoff protocol
@@ -247,15 +264,16 @@ in the cloud folder: those are the user's responsibility.
 - Never terminates Codex by force. With `[sync] close_codex = true` a sync asks
   the desktop app to quit the normal way and writes only after the process
   check confirms it has stopped; if it does not quit, nothing is written.
-- Nothing in Codex's SQLite databases beyond three narrow edits, each made with
+- Ordinary operations make three narrow SQLite edits, each made with
   Codex closed, after a verified backup and only when needed: Codex's chat-list
   rebuild status (`backfill_state`) — set to rebuild when you ask for it, and
   back to complete when a rebuild is stuck and Codex cannot start (`D-032`) —
   for a chat with no name here, the name the other machine shows; and, for a
   chat archived or brought back on the other machine, its place and archive
-  mark in Codex's list (`D-035`). It never creates or
-  deletes chat rows, never rewrites `session_index.jsonl` and never modifies
-  project records.
+  mark in Codex's list (`D-035`).
+- Confirmed project import can add projects and assign existing, unbound chat
+  rows. Codex creates chat rows through its own catalogue rebuild. codexSync
+  leaves `session_index.jsonl` alone.
 - No real-time sync: one machine works at a time.
 - No checks of the cloud client or of free space in the cloud folder.
 

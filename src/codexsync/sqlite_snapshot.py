@@ -1,8 +1,9 @@
 """Materialize SQLite's committed main + WAL image without opening either.
 
 Only the documented WAL format 3007000 is accepted. Checksums cover every
-complete frame, including uncommitted frames; malformed/truncated tails are
-refused. No recovery, checkpoint, shared-index rebuild or file write occurs.
+current-generation frame, including uncommitted frames. An older tail
+left by SQLite after a WAL reset requires verified shared-index evidence.
+No recovery, checkpoint, shared-index rebuild or file write occurs.
 The result is for a private in-memory SQLite connection, never for persistence.
 """
 from __future__ import annotations
@@ -25,7 +26,49 @@ def _checksum(payload: bytes, previous: tuple[int, int], order: str) -> tuple[in
     return first, second
 
 
-def materialize_database(main: bytes, wal: bytes = b"", *, max_bytes: int = MAX_SNAPSHOT_BYTES) -> bytes:
+def _verified_recycled_tail(
+    index: bytes, wal: bytes, offset: int, last_commit: int, page_size: int, order: str,
+) -> bool:
+    # SQLite's WAL format allows a reset to overwrite only the start of the
+    # file. The duplicated WAL-index headers identify its last committed
+    # frame independently of the physical file length.
+    if not last_commit or len(index) < 136 or index[:48] != index[48:96]:
+        return False
+    current_salt = wal[16:24]
+    stale_salt = wal[offset + 8:offset + 16]
+    preceding_generation = (int.from_bytes(current_salt[:4], "big") - 1) & 0xFFFFFFFF
+    if int.from_bytes(stale_salt[:4], "big") != preceding_generation or stale_salt[4:] == current_salt[4:]:
+        return False
+    frame_size = 24 + page_size
+    stamp_order = next((
+        endian for endian in ("<", ">") if struct.unpack(endian + "I", index[:4])[0] == 3007000
+    ), None)
+    if stamp_order is None or index[32:40] != current_salt:
+        return False
+    if index[4:8] != bytes(4) or index[12:14] != bytes((1, int(order == ">"))):
+        return False
+    index_page_size = struct.unpack(stamp_order + "H", index[14:16])[0]
+    if (65536 if index_page_size == 1 else index_page_size) != page_size:
+        return False
+    if _checksum(index[:40], (0, 0), stamp_order) != struct.unpack(stamp_order + "II", index[40:48]):
+        return False
+    frame_count, size, ck1, ck2 = struct.unpack(stamp_order + "IIII", index[16:32])
+    if frame_count != (last_commit - 32) // frame_size + 1:
+        return False
+    if size != struct.unpack(">I", wal[last_commit + 4:last_commit + 8])[0]:
+        return False
+    if (ck1, ck2) != struct.unpack(">II", wal[last_commit + 16:last_commit + 24]):
+        return False
+    # A later current-generation frame would indicate damage or a mixed
+    # capture, rather than a tail left behind by a reset.
+    return all(
+        wal[pos + 8:pos + 16] != current_salt for pos in range(offset, len(wal), frame_size)
+    )
+
+
+def materialize_database(
+    main: bytes, wal: bytes = b"", *, max_bytes: int = MAX_SNAPSHOT_BYTES, shared_index: bytes = b"",
+) -> bytes:
     """Apply only frames through the last commit, with no source handles.
 
     Bounded main/WAL/output lengths protect diagnostic reads from a malformed
@@ -57,12 +100,15 @@ def materialize_database(main: bytes, wal: bytes = b"", *, max_bytes: int = MAX_
         if checksum != struct.unpack(">II", wal[24:32]):
             raise SnapshotRefused("SQLITE_WAL_CHECKSUM")
         pending: dict[int, bytes] = {}
+        last_commit = 0
         for offset in range(32, len(wal), 24 + page_size):
+            if wal[offset+8:offset+16] != wal[16:24]:
+                if _verified_recycled_tail(shared_index, wal, offset, last_commit, page_size, order):
+                    break
+                raise SnapshotRefused("SQLITE_WAL_SALT")
             page_number, size = struct.unpack(">II", wal[offset:offset+8])
             if not page_number or max(page_number, size) > max_bytes // page_size:
                 raise SnapshotRefused("SQLITE_WAL_PAGE_RANGE")
-            if wal[offset+8:offset+16] != wal[16:24]:
-                raise SnapshotRefused("SQLITE_WAL_SALT")
             page = wal[offset+24:offset+24+page_size]
             checksum = _checksum(wal[offset:offset+8], checksum, order)
             checksum = _checksum(page, checksum, order)
@@ -81,6 +127,7 @@ def materialize_database(main: bytes, wal: bytes = b"", *, max_bytes: int = MAX_
                 committed = {number: value for number, value in committed.items() if number <= size}
                 pending.clear()
                 commit_size = size
+                last_commit = offset
     image = bytearray(main[:commit_size * page_size])
     if len(image) < commit_size * page_size:
         image.extend(bytes(commit_size * page_size - len(image)))

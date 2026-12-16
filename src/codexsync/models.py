@@ -45,6 +45,7 @@ class SyncConfig:
     #: ``ask`` (wait for the person), ``remove`` (on the other machines too),
     #: ``bring_back`` (take it back from them).
     removed_projects: str = "ask"
+    require_sqlite_registry: bool = False
 
 
 @dataclass(slots=True)

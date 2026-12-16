@@ -299,13 +299,17 @@ def _plain_state(root: Path, limit: int, cache: HashCache, secrets: SecretRule) 
         for name in subdirs:
             child = current / name
             try:
-                if name in EXCLUDED_DIRS or is_link(child, child.lstat()):
+                if name.casefold() in SECRET_NAMES or name in EXCLUDED_DIRS or is_link(child, child.lstat()):
                     continue
             except OSError:
                 continue
             kept.append(name)
         subdirs[:] = sorted(kept)
         for name in sorted(names):
+            # Credential files are never inventory, even under the optional
+            # hash policy for ordinary project secrets.
+            if name.casefold() in SECRET_NAMES:
+                continue
             path = current / name
             try:
                 info = path.lstat()

@@ -58,8 +58,7 @@ Syncthing 并不够：Codex 可能正在写入它，同一个对话可能在两�
 - **可以自动运行** —— 交接监视器、`.codex` 副本和定期快照都是操作系统的普通任务。
   → [自动化](docs/zh/CONFIGURATION.md#自动化)
 
-它不是 Codex 客户端，也不做实时同步。它从不强制结束 Codex，对 Codex 的数据库只做三处
-有限且先备份的修改：[它不做什么](docs/zh/README.md#它不做什么)。
+同步传递项目列表。在接收电脑上确认 SQLite 导入后，Codex 才会注册所选项目和聊天分配。 [导入项目](docs/zh/PROJECTS.md#从-sqlite-注册表导入项目)
 
 ## 隐私与安全
 
@@ -68,8 +67,7 @@ Syncthing 并不够：Codex 可能正在写入它，同一个对话可能在两�
 - **代码通过 git 传递，而不是 codexSync。** 项目文件从不被复制，其中的机密文件甚至不会被打开；IDE 中 Codex 扩展的聊天位于 `~/.codex`，会和其他内容一起传递。
   → [项目文件夹](docs/zh/PROJECTS.md#项目文件夹)
 - **只在 Codex 关闭时写入。** 无法确定时，什么都不写。如果你允许，同步会先请求 Codex 退出——绝不强制。
-- **没有经过校验的备份，什么都不会被替换**；每次写入都记入事务日志，被中断的写入可以
-  继续完成或回滚。
+- **没有经过校验的备份，什么都不会被替换。** 常规同步使用恢复日志，确认后的 SQLite 导入在一个事务中更新两个目录。
 
 发现了安全或数据安全方面的问题？见 [SECURITY.md](./SECURITY.md)。
 
@@ -116,8 +114,8 @@ codexsync -c config.toml doctor
 
 ## 状态
 
-**0.2.0a2** 是 0.2 的第二个 alpha 版本，提供命令行、窗口（`codexsync[gui]` 或 `codexsync-gui.exe`）、Linux 软件包和 npm 包。
-0.2 理解并修改的 Codex 状态比 0.1 多得多，每次写入都经过锁、日志和经过校验的备份。如果你在两台或更多机器上使用 Codex，
+当前版本为 **0.2.0a2**。窗口和命令行都支持确认后导入 SQLite 项目。
+[从源码构建 Windows 程序](docs/zh/README.md#从源码构建-windows-程序)。如果你在两台或更多机器上使用 Codex，
 请[告诉我们](https://github.com/kroxiksut/codexSync/issues/new/choose)结果。0.2 alpha 写入的数据仍然可以读取。
 
 ### 如果你有 Mac

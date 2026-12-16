@@ -158,8 +158,8 @@ The cloud → local and local → cloud plan.
 - The **History** tab lists past runs: when, what (settings files, chats,
   projects — one full sync is three rows), result, who started them, what they
   carried and their backup. See [Synchronisation → History](SYNC.md#history).
-- A sync never asks Codex to rebuild its chat list. When it carried chats Codex
-  does not show yet, the result says how many, with a button to
+- A sync never asks Codex to rebuild its chat list. When local chats are
+  missing from the catalogue, the result gives the total and links to
   [*Recovery → Codex state*](#recovery), where you ask for the rebuild when
   Codex can be left open until it finishes.
 
@@ -225,6 +225,9 @@ Projects, their roots and their chats counted by reason (pinned, by path, by rul
 only), plus chats under no project. Select a project to **show its chats**,
 **move its folder** or **open the folder**.
 
+- **Import projects** reviews incoming SQLite projects, destination folders
+  and chat assignments. If Codex still needs to index a chat, the dialog links
+  to the chat-list rebuild. Follow the [project import guide](PROJECTS.md#import-projects-with-the-sqlite-registry).
 - **Move its folder…** copies the project into a new folder, verifies every
   file, and only then points Codex at the new root. The old folder is never
   modified or deleted.

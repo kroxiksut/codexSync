@@ -17,7 +17,9 @@ Report it privately if codexSync could:
   that does not restore what it claims to;
 - adopt a file that another machine, a cloud client or a person changed as if
   it were its own (a journal, a manifest, a plan, a handoff record);
-- write outside the folders the configuration names;
+- write outside the configured state areas or the project destinations you approved;
+- register projects or assign chats without confirmation, or apply an import
+  after its approved plan changed;
 - run something other than what an installed scheduled task was meant to run.
 
 A crash, a wrong message or a refusal that leaves your state untouched is an

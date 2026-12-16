@@ -11,12 +11,9 @@ repairing a handoff and moving a project's files. In the window these are the
 [Chat bindings](GUI.md#chat-bindings) and [Projects](GUI.md#projects) screens.
 
 > [!NOTE]
-> Codex also keeps projects in `state_*.sqlite`, and codexSync never modifies
-> those project records.
-> Moving or remapping a project therefore rewrites the root in
-> `.codex-global-state.json` only, and deleting or merging projects is not offered.
-> `doctor` reports this on every run
-> ([experiment](../dev/experiments/project-registry-contract.md)).
+> With the strict SQLite registry profile, new projects and chat assignments
+> require a [confirmed import](#import-projects-with-the-sqlite-registry).
+> Ordinary sync publishes and compares the SQLite project catalogues.
 
 ## Chats
 
@@ -68,7 +65,37 @@ codexsync -c config.toml chats move --chat 3f9c2e71 --to Atlas --confirm <plan-i
   anything afterwards fails.
 - `--dry-run` runs every check and writes nothing.
 
+## Import projects with the SQLite registry
+
+Use the [strict SQLite settings and a local state backup folder](CONFIGURATION.md#sqlite-project-import).
+
+1. Close Codex Desktop on the source computer and select **Synchronise**.
+   Wait for the shared folder to finish syncing.
+2. With Codex Desktop closed on the receiving computer, select **Synchronise**
+   in CodexSync. Open **Import projects** from the sync result or the **Projects**
+   page. Choose the source computer and review the local destination paths.
+3. If a chat shows **Waiting for Codex to index**, select **Codex's chat list**.
+   Choose **Prepare a chat-list rebuild**, then **Ask Codex to rebuild**.
+   Start Codex Desktop and wait for the chats to appear.
+4. Close Codex Desktop, return to **Projects → Import projects** and select
+   **Refresh**. Select the ready projects and choose **Import selected**.
+   CodexSync verifies a local backup before writing. It creates any approved
+   missing folders as empty directories.
+5. Open Codex Desktop and check the projects and chats in its sidebar.
+   The import also supports empty projects. Use **Later** to defer a project
+   and reopen the proposal from **Projects** when you are ready.
+
+The terminal CLI offers the same workflow through `projects import --source-machine <peer>`.
+Use `--dry-run` to review it. If a chat is waiting for indexing, run
+`sessions catalogue` with Codex closed and follow its confirmation instructions.
+Start Codex to rebuild the list, then close it and run the import again.
+Projects already removed locally stay blocked in the SQLite import preview.
+Projects may share a source folder. The preview flags ambiguous mappings
+that send different source folders to one destination.
+
 ## Projects between machines
+
+The following workflow applies to the JSON registry.
 
 Codex's sidebar — the projects, their order, which are pinned, and which chats
 an explicit binding puts under a project — is part of `.codex-global-state.json`.
@@ -103,9 +130,8 @@ codexsync -c config.toml projects sync --confirm-plan <id>    # Codex closed: me
 
 The write goes through the same envelope as every other change to the global
 state: Codex closed, a verified backup first, and a rollback through
-[`recover`](RECOVERY.md#interrupted-mutations) if anything fails. Codex also
-keeps projects in `state_*.sqlite`, whose project records codexSync never
-modifies; the sidebar follows the JSON file.
+[`recover`](RECOVERY.md#interrupted-mutations) if anything fails. This
+workflow applies to the JSON registry.
 
 ### A project removed in Codex
 

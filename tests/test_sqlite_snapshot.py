@@ -41,6 +41,29 @@ class SQLiteSnapshotTests(unittest.TestCase):
     def test_committed_wal_frames_are_the_truth_without_opening_the_source_database(self):
         self.assertEqual(self.value(materialize_database(self.main, self.wal)), "committed")
 
+    def test_reused_wal_tail_is_accepted_only_with_matching_index_evidence(self):
+        self.writer.execute("CREATE TABLE padding (value BLOB)")
+        self.writer.execute("INSERT INTO padding VALUES (zeroblob(100000))")
+        self.writer.commit()
+        self.assertEqual(self.writer.execute("PRAGMA wal_checkpoint(RESTART)").fetchone()[0], 0)
+        self.writer.execute("UPDATE marker SET value='after restart'")
+        self.writer.commit()
+        main = self.database.read_bytes()
+        wal = self.database.with_name(self.database.name + "-wal").read_bytes()
+        index = self.database.with_name(self.database.name + "-shm").read_bytes()
+        with self.assertRaisesRegex(SnapshotRefused, "SQLITE_WAL_SALT"):
+            materialize_database(main, wal)
+        self.assertEqual(self.value(materialize_database(main, wal, shared_index=index)), "after restart")
+        for offset in (0, 40, 48):
+            damaged = bytearray(index)
+            damaged[offset] ^= 1
+            with self.subTest(offset=offset), self.assertRaisesRegex(SnapshotRefused, "SQLITE_WAL_SALT"):
+                materialize_database(main, wal, shared_index=bytes(damaged))
+        damaged = bytearray(wal)
+        damaged[56] ^= 1
+        with self.assertRaisesRegex(SnapshotRefused, "SQLITE_WAL_CHECKSUM"):
+            materialize_database(main, bytes(damaged), shared_index=index)
+
     def test_valid_uncommitted_tail_does_not_replace_last_committed_state(self):
         # Capture a second real commit then clear its commit mark and re-checksum
         # it. This models SQLite spilling a transaction before COMMIT.

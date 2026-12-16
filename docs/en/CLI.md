@@ -64,6 +64,7 @@ only reads (or writes outside `.codex`) and may run at any time.
 | `chats list` / `chats tree` | no | Find chats and see which project each is in | [Projects](PROJECTS.md#chats) |
 | `chats move` | **yes** | Put chosen chats under one project | [Projects](PROJECTS.md#moving-chats-to-a-project) |
 | `projects sync` | **yes** | Merge other machines' project lists into this one, then publish this one's (preview without `--confirm-plan`) | [Projects](PROJECTS.md#projects-between-machines) |
+| `projects import` | **yes** | Review and confirm missing SQLite projects and chat assignments (preview with `--dry-run`) | [Project import](PROJECTS.md#import-projects-with-the-sqlite-registry) |
 | `projects files` | no | Whether this machine's project folders hold what other machines last had | [Projects](PROJECTS.md#project-folders) |
 | `projects places` | no | Where each project of another machine is on this one, and what this machine was told | [Projects](PROJECTS.md#on-another-operating-system) |
 | `projects removed` | workspace only | Projects removed in Codex here (waiting for an answer) and, on purpose, elsewhere; `--everywhere` or `--bring-back` answers for one removed here | [Projects](PROJECTS.md#a-project-removed-in-codex) |

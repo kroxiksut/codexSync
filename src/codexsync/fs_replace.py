@@ -52,11 +52,20 @@ def replace_with_retry(
     before_retry: Callable[[], None] | None = None,
     src_dir_fd: int | None = None,
     dst_dir_fd: int | None = None,
+    exclusive: bool = False,
 ) -> None:
-    """``os.replace(source, target)``, retried while the target is locked."""
+    """Retry transient locks. Exclusive installs must never replace a file."""
+    if exclusive and (src_dir_fd is not None or dst_dir_fd is not None):
+        raise ValueError("Exclusive installs require paths")
     for attempt in range(REPLACE_ATTEMPTS):
         try:
-            if src_dir_fd is None and dst_dir_fd is None:
+            if exclusive:
+                if os.name == "nt":
+                    os.rename(source, target)
+                else:
+                    os.link(source, target)
+                    os.unlink(source)
+            elif src_dir_fd is None and dst_dir_fd is None:
                 os.replace(source, target)
             else:
                 os.replace(source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)

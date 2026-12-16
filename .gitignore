@@ -50,6 +50,8 @@ test-write-probe/
 config.toml
 config2.toml
 config.local.toml
+config-sqlite*.toml
+project.local.json
 
 # Russian working documents (local planning notes, not part of the repository)
 *.ru.md

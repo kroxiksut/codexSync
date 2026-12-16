@@ -114,7 +114,7 @@ class ChatDirectoryTests(unittest.TestCase):
         def pack(plain: Path, packed: Path, codec: JsonlCodec) -> None:
             if codec is JsonlCodec.ZSTD:
                 # Codex's container; codexSync reads it and never writes it.
-                from compression import zstd
+                from codexsync.jsonl_codec import _zstd as zstd
 
                 packed.write_bytes(zstd.compress(plain.read_bytes()))
             else:

@@ -275,7 +275,7 @@ SECRET_NAMES = frozenset({
 })
 
 def _is_secret(relative_path: str) -> bool:
-    return any(part in SECRET_NAMES for part in relative_path.replace("\\", "/").split("/"))
+    return any(part.casefold() in SECRET_NAMES for part in relative_path.replace("\\", "/").split("/"))
 
 def _is_plain_copy_candidate(relative_path: str) -> bool:
     """Whether plain `sync` may copy this path at all.
@@ -291,13 +291,12 @@ def _is_semantic_owned(relative_path: str) -> bool:
     rel = relative_path.replace("\\", "/").strip("/")
     name = rel.rsplit("/", 1)[-1]
     return (
-        rel == ".codex-global-state.json"
+        name.casefold().startswith(".codex-global-state.")
+        or name.casefold().endswith((".sqlite", ".sqlite-wal", ".sqlite-shm", ".sqlite-journal"))
         or rel == SESSION_INDEX_FILE
         or rel.startswith("sessions/")
         or rel.startswith("archived_sessions/")
         or rel.startswith("sqlite/")
-        # Codex 0.163's chat projection (CS-426) is a catalogue too (CS-468).
-        or (name.startswith(("state_", "thread_history_")) and any(name.endswith(suffix) for suffix in (".sqlite", ".sqlite-wal", ".sqlite-shm", ".sqlite-journal")))
     )
 
 def _apply_session_mode(

@@ -66,7 +66,7 @@ def _stamp(path: Path) -> tuple[int, int, int, int, int] | None:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def _capture(database: Path, limit: int) -> tuple[bytes, bytes]:
+def _capture(database: Path, limit: int) -> tuple[bytes, bytes, bytes]:
     check_source_read_lock(database)
     paths = (database, *(database.with_name(database.name + suffix) for suffix in ("-wal", "-shm", "-journal")))
     before = tuple(_stamp(path) for path in paths)
@@ -89,7 +89,7 @@ def _capture(database: Path, limit: int) -> tuple[bytes, bytes]:
     if tuple(_stamp(path) for path in paths) != before:
         raise SnapshotRefused("READ_CHANGED")
     check_source_read_lock(database)
-    return payloads[0], payloads[1] or b""
+    return payloads[0], payloads[1] or b"", payloads[2] or b""
 
 
 def _unavailable(asset_set: SQLiteSet, code: str = "SQLITE_UNAVAILABLE", *, unreadable: bool = False) -> _Facts:
@@ -100,8 +100,8 @@ def _unavailable(asset_set: SQLiteSet, code: str = "SQLITE_UNAVAILABLE", *, unre
 def _materialize(root: Path, asset_set: SQLiteSet, *, cold: bool, limit: int) -> _Facts:
     database = root / asset_set.database.relative_path
     try:
-        main, wal = _capture(database, limit)
-        image = materialize_database(main, wal, max_bytes=limit)
+        main, wal, shared_index = _capture(database, limit)
+        image = materialize_database(main, wal, max_bytes=limit, shared_index=shared_index)
         connection = sqlite3.connect(":memory:")
         try:
             connection.deserialize(image)
