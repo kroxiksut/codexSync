@@ -30,7 +30,8 @@ database in rollback mode. Check the preview and backup before retrying.
 
 The paired probe passed with two original histories and an empty project
 on App Server 0.177.4. The Desktop catalogue in that probe is synthetic.
-Actual sidebar visibility after a Desktop restart remains unverified.
+The user later confirmed that the projects created by a paired CLI import
+appeared in Codex Desktop on Laptop. The probe does not exercise that sidebar.
 
 ## Scope
 
@@ -87,8 +88,9 @@ preview includes destination paths, folders that would be created, and
 per-chat readiness. Use `--json` for structured output. It does not start
 App Server or apply an import.
 
-Previews mark matching names under different identities, shared destinations,
-linked paths, and chats with missing or ambiguous histories for review.
+Previews mark matching names under different identities, conflicting
+destination mappings, linked paths and missing or ambiguous histories for
+review. Projects can share a folder already shared on the source machine.
 Replacing an existing directory changes the plan ID even when the path
 is the same. A running Codex or unknown process state makes the preview
 provisional. A protected state, backup, or coordination directory is never
@@ -113,8 +115,9 @@ project from Desktop. The proposal identified destination directories to
 create. The subsequent full sync reported zero added projects and two
 chats whose project was not registered locally. The receiving sidebar
 did not show either project.
-The history handoff passed. The desktop import acceptance case remains
-open. The read-only preview did not perform a project import.
+The history handoff passed in this first run. A later confirmed paired CLI
+import made the projects visible on Laptop. The first run used only the
+read-only preview and ordinary sync.
 
 ### Isolated desktop acceptance
 
@@ -124,18 +127,16 @@ reads and restarts verify backend persistence. When the fixture starts
 with a pre-existing, consistent desktop catalogue, the API-only import
 leaves it unchanged. The strict reader then refuses the divergent catalogue
 with `desktop local-projects differs from the native catalogue`. This is a
-reproducible reason to keep the live import disabled. The desktop sidebar still
-needs a test under a separate Windows user or VM with an isolated Codex
-Desktop profile. [OpenAI Codex issue 54482](https://github.com/openai/codex/issues/54482)
+reproducible reason to reject the App Server-only approach.
+[OpenAI Codex issue 54482](https://github.com/openai/codex/issues/54482)
 reports a distinct desktop project assignment cache and reversions after
 App Server changes on earlier desktop versions.
 
 Acceptance requires the imported project, its chats and the empty project
 to appear in the sidebar, stay visible after restarting Codex Desktop, and
 remain duplicate-free after a repeated transfer. Also verify the actual
-working folder when continuing a transferred chat. Keep the existing SQLite
-write constraints and project registry gates until that evidence exists.
-These findings do not enable any production import.
+working folder when continuing a transferred chat. These checks are useful
+when testing a new Codex Desktop version.
 
 ## Supported desktop entry points
 

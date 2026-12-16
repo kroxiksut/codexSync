@@ -22,9 +22,8 @@ By submitting a contribution (code, docs, tests, or other material), you agree t
 ## Test and Platform Notes
 
 - Project packaging requires Python `3.11+` (see `pyproject.toml`).
-- CI currently validates on `windows-latest` and `macos-latest`.
-- Linux runtime support is currently out of MVP scope, so Linux CI is intentionally disabled.
-- Markdown files use the lowercase `.md` extension. Document names stay uppercase (`README.md`, `AI_RULES.md`); only the extension is lowercase.
+- CI validates Windows and macOS. Linux checks also run and are allowed to fail while Linux support is experimental.
+- Use the lowercase `.md` extension. Retain the repository's naming conventions, such as uppercase top-level documents and lowercase names for experiment notes.
 
 ## Quality and Safety Expectations
 

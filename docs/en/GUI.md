@@ -158,8 +158,8 @@ The cloud → local and local → cloud plan.
 - The **History** tab lists past runs: when, what (settings files, chats,
   projects — one full sync is three rows), result, who started them, what they
   carried and their backup. See [Synchronisation → History](SYNC.md#history).
-- A sync never asks Codex to rebuild its chat list. When it carried chats Codex
-  does not show yet, the result says how many, with a button to
+- A sync never asks Codex to rebuild its chat list. When local chats are
+  missing from the catalogue, the result gives the total and links to
   [*Recovery → Codex state*](#recovery), where you ask for the rebuild when
   Codex can be left open until it finishes.
 

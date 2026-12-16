@@ -53,7 +53,9 @@ state as a guarded handoff, not as ordinary file synchronisation.
   bindings arrive where Codex looks for them, even when a project folder has
   another path on the other machine. A project's own files are not copied: a
   full sync compares the folders and says what is missing.
-  → [Projects and chats](docs/en/PROJECTS.md)
+  SQLite projects and their chat assignments can be imported after review
+  and confirmation on the receiving machine.
+  → [Import projects](docs/en/PROJECTS.md#import-projects-with-the-sqlite-registry)
 - **Never merges two histories** — every session branch is classified; a chat
   continued on both machines keeps one whole copy, by your rule or your choice,
   and the other is saved. → [Sessions](docs/en/SESSIONS.md)
@@ -68,8 +70,9 @@ state as a guarded handoff, not as ordinary file synchronisation.
   snapshots are ordinary tasks of your OS. → [Automation](docs/en/CONFIGURATION.md#automation)
 
 Not a Codex client and not a real-time sync. It never terminates Codex by
-force, and edits Codex's databases only in three narrow, backed-up ways:
-[what it does not do](docs/en/README.md#what-it-does-not-do).
+force. A confirmed SQLite project import backs up the local Codex state
+before registering projects and assigning chats.
+See [the SQLite write rules](docs/en/README.md#what-it-does-not-do).
 
 ## Privacy and safety
 
@@ -83,8 +86,9 @@ force, and edits Codex's databases only in three narrow, backed-up ways:
   → [Project folders](docs/en/PROJECTS.md#project-folders)
 - **Writes only while Codex is closed.** When that cannot be determined, nothing
   is written. If you allow it, a sync asks Codex to quit first — never forcibly.
-- **Nothing is replaced without a verified backup**, and every write is
-  journaled, so an interrupted one can be resumed or rolled back.
+- **Nothing is replaced without a verified backup.** Ordinary sync writes
+  use a recovery journal. Confirmed SQLite project imports update both
+  catalogues in a single transaction.
 
 Found a security or data-safety problem? See [SECURITY.md](./SECURITY.md).
 
@@ -94,6 +98,7 @@ Found a security or data-safety problem? See [SECURITY.md](./SECURITY.md).
 (or `…-arm64.zip`) from [Releases](https://github.com/kroxiksut/codexSync/releases),
 unpack it and run `codexsync-gui.exe`. The same executable can also run CLI
 subcommands. Windows 10 (1809) or later.
+For local changes, [build the Windows executable from this checkout](docs/en/README.md#build-the-windows-executable).
 
 **With Node.js**, on Windows or Linux:
 `npm install -g @kroxut/codexsync` ([installing with npm](docs/en/README.md#install)).
@@ -140,10 +145,9 @@ Every page in one place: [docs/](docs/README.md). For contributors:
 
 ## Status
 
-**0.2.0a2** — the second alpha of 0.2, with a window (`codexsync[gui]` or
-`codexsync-gui.exe`) next to the command line, and the first with packages for
-Linux and npm. 0.2 understands and changes far more of Codex's state than 0.1, and every
-write goes through the lock, journal and verified backup. If you use Codex on
+**0.2.0a2** is the version of this checkout. It includes confirmed
+SQLite project import in the window and CLI. The upstream 0.2 alpha introduced
+the window and packages for Linux and npm. If you use Codex on
 two or more machines, please [tell us](https://github.com/kroxiksut/codexSync/issues/new/choose)
 what happened. Data the 0.2 alpha wrote stays readable.
 

@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+- Add confirmed SQLite project import in the window and CLI. Import can
+  create approved destination folders, register empty projects and assign
+  imported chats after Codex indexes them.
+- Preserve intentionally shared project roots and detect conflicting path
+  mappings. Keep locally removed SQLite projects out of ready-to-import plans.
+- Clarify sync reporting for chats already visible under a project and for
+  local chats missing from the catalogue.
+
 ## [0.2.0a2] - 2026-11-17
 
 **codexSync 0.2.0a2.** This second alpha hands your Codex work between machines as one

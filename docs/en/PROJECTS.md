@@ -67,6 +67,8 @@ codexsync -c config.toml chats move --chat 3f9c2e71 --to Atlas --confirm <plan-i
 
 ## Import projects with the SQLite registry
 
+Use the [strict SQLite settings and a local state backup folder](CONFIGURATION.md#sqlite-project-import).
+
 1. Close Codex Desktop on the source computer and select **Synchronise**.
    Wait for the shared folder to finish syncing.
 2. With Codex Desktop closed on the receiving computer, select **Synchronise**
@@ -83,10 +85,13 @@ codexsync -c config.toml chats move --chat 3f9c2e71 --to Atlas --confirm <plan-i
    The import also supports empty projects. Use **Later** to defer a project
    and reopen the proposal from **Projects** when you are ready.
 
-The CLI offers the same workflow through `projects import --source-machine <peer>`.
+The terminal CLI offers the same workflow through `projects import --source-machine <peer>`.
 Use `--dry-run` to review it. If a chat is waiting for indexing, run
 `sessions catalogue` with Codex closed and follow its confirmation instructions.
 Start Codex to rebuild the list, then close it and run the import again.
+Projects already removed locally stay blocked in the SQLite import preview.
+Projects may share a source folder. The preview flags ambiguous mappings
+that send different source folders to one destination.
 
 ## Projects between machines
 
