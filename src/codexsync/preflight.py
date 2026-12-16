@@ -75,7 +75,7 @@ DETAIL_CODES = frozenset({
     "codex_compat.rebuild_status", "codex_compat.global_state", "codex_compat.other", "codex_compat.unchecked",
     "config_compat.not_inspected", "config_compat.current", "config_compat.blocked", "config_compat.differs",
     "sync_rules.rules", "sync_rules.propagate",
-    "project_registry.proven", "project_registry.json_only",
+    "project_registry.proven", "project_registry.json_only", "project_registry.sqlite",
     "path.missing", "path.not_dir", "path.ok", "path.unreadable",
     "manifest.ok", "manifest.failed",
     "plugin_inventory.counts", "plugin_inventory.malformed", "plugin_inventory.missing",
@@ -259,6 +259,16 @@ def run_preflight(
             catalog, catalog_available, parallel[name] = result
         else:
             parallel[name] = result
+    from . import native_registry
+    if local_dir is not None and native_registry.active(local_dir):
+        schema = parallel["global_state_schema"]
+        healthy = schema.status == "PASS"
+        parallel["project_registry"] = PreflightCheckResult(
+            "project_registry", "PASS" if healthy else "FAIL",
+            "SQLite catalogues agree. Check visibility and change assignments in Codex."
+            if healthy else schema.details,
+            (_part("project_registry.sqlite"),) if healthy else (),
+        )
     checks[2:2] = [parallel[name] for name in ("config_compat", "sync_rules", "project_registry")]
     if local_dir is not None:
         facts["catalog"] = catalog if catalog_available else None
@@ -739,6 +749,10 @@ def _project_roots(
     local_dir: Path, max_state_bytes: int, *, global_state: GlobalStateObservation | None = None,
 ) -> list[str]:
     """Every project root the global state names; none when it cannot be read."""
+    from . import native_registry
+    if native_registry.active(local_dir):
+        view = native_registry.read(local_dir, strict=True)
+        return [r for p in view.projects.values() for r in p["rootPaths"]]
     if global_state is None:
         global_state = observe_global_state(local_dir / ".codex-global-state.json", max_state_bytes)
     if global_state.status is not GlobalStateStatus.AVAILABLE:
@@ -914,6 +928,15 @@ def _check_global_state_schema(
     never appears, so the protection is silently inert. Without this check the
     only symptom is an exit code from a command the user may never run.
     """
+    from . import native_registry
+    if native_registry.active(local_dir):
+        try:
+            view = native_registry.read(local_dir, strict=True)
+        except Exception as exc:
+            return PreflightCheckResult("global_state_schema","FAIL",str(exc))
+        return PreflightCheckResult("global_state_schema", "PASS",
+            f"SQLite read-only: projects={len(view.projects)}, bindings={len(view.bindings)}",
+            (_part("global_state_schema.ok", schema="SQLite", projects=len(view.projects), bindings=len(view.bindings)),))
     if global_state is None:
         global_state = observe_global_state(local_dir / ".codex-global-state.json", cfg.guardian.max_state_bytes)
     source = global_state.boundary.source

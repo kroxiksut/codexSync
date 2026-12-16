@@ -55,7 +55,7 @@ def _records(turns: int) -> bytes:
 
 
 def _zstd(data: bytes) -> bytes:
-    from compression import zstd  # only reached where ZSTD_READABLE
+    from codexsync.jsonl_codec import _zstd as zstd  # only reached where ZSTD_READABLE
 
     return zstd.compress(data)
 

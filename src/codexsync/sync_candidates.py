@@ -81,7 +81,7 @@ def list_sync_candidates(cfg: AppConfig, relative: str = "") -> tuple[SyncCandid
             f"{relative!r} is not a folder inside the Codex state directory",
             code="ROOT_OUTSIDE_STATE", params={"path": relative},
         )
-    if any(part in SECRET_NAMES for part in parts):
+    if any(part.casefold() in SECRET_NAMES for part in parts):
         raise ConfigError(
             f"{relative!r} is a secret folder; codexSync does not list it",
             code="ROOT_IS_SECRET", params={"path": relative},
@@ -102,7 +102,7 @@ def list_sync_candidates(cfg: AppConfig, relative: str = "") -> tuple[SyncCandid
     path_filter = PathFilter(cfg.filters.exclude_globs)
     candidates = []
     for name in sorted(found, key=str.casefold):
-        if name in SECRET_NAMES:
+        if name.casefold() in SECRET_NAMES:
             continue
         entry = found[name]
         child = f"{node}/{name}" if node else name

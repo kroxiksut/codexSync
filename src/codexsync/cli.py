@@ -20,6 +20,8 @@ from .app import (
     sync_projects,
     place_project,
     project_places,
+    apply_project_import,
+    preview_project_import,
     project_removals,
     decide_project_removal,
     PlacesReport,
@@ -1042,6 +1044,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --confirm-plan: run every check, including the process gate, and write nothing",
     )
     projects_sync.add_argument("--json", action="store_true", dest="as_json", help="Machine-readable output")
+    project_import_preview = projects_sub.add_parser(
+        "import-preview",
+        help="Inspect proposed local projects, folders and chat assignments without writing",
+    )
+    project_import_preview.add_argument("--source-machine", help="Peer that published the projects")
+    project_import_preview.add_argument("--json", dest="as_json", action="store_true")
+    project_import = projects_sub.add_parser(
+        "import", help="Review and confirm a local Desktop project import with Codex closed",
+    )
+    project_import.add_argument("--source-machine", required=True, help="Peer that published the projects")
+    project_import.add_argument("--dry-run", action="store_true", help="Show the plan without importing")
     projects_files = projects_sub.add_parser(
         "files",
         help="Whether this machine's project folders hold what other machines last had; writes nothing",
@@ -1350,6 +1363,8 @@ def _run_full_sync(args: argparse.Namespace, config_path: Path, cfg: AppConfig) 
 def _print_full_preview(summary, config_path: Path, *, title: str) -> None:
     """What a full sync would do: `sync` without `--apply`, and `plan` (CS-411)."""
     print(f"{title} on {summary.machine} (chats paired with {summary.source}); nothing was written.")
+    if getattr(summary, "chats_only", False):
+        print("  Scope includes all chats and archives across projects. Settings files excluded.")
     if summary.volatile:
         print(
             "  Codex is running: this is a picture of a state it is still writing; "
@@ -1370,6 +1385,8 @@ def _print_full_preview(summary, config_path: Path, *, title: str) -> None:
             f"  projects: {summary.projects_to_add} to add, "
             f"{summary.project_changes} change(s) to the project list"
         )
+    for detail in getattr(summary, "project_review", ()):
+        print(f"  Review in Codex | {detail}")
     if summary.waiting_for:
         print(
             "  waiting for the cloud to deliver: " + ", ".join(summary.waiting_for)
@@ -1463,6 +1480,10 @@ def _print_handoff_result(result) -> None:
             f"  chat files Codex still does not list after rebuilding: {result.chats_codex_ignores} "
             "(the files are in place; `sessions catalogue` lists them)"
         )
+    for detail in getattr(result, "project_review", ()):
+        print(f"  Review in Codex | {detail}")
+    if any("NOT_REGISTERED_LOCALLY" in detail for detail in getattr(result, "project_review", ())):
+        print("  With Codex closed, review missing projects with 'projects import --source-machine <peer>'.")
     for name in result.steps_not_done:
         print(f"  not done this time, the next sync tries again (the log says why): {name}")
     print(
@@ -2048,6 +2069,9 @@ def _project_sync_json(result: ProjectSyncResult) -> dict:
         "folder": str(result.root),
         "plan_id": plan.plan_id,
         "from_machines": list(result.pending),
+        **({"registry": "sqlite-read-only", "local_counts": result.native_counts, "missing_roots": result.missing_roots,
+            "assignment_review": [dict(peer=m, thread=t, project=n, reason=r)
+                                  for m,t,n,r in result.native_notes]} if result.native_counts else {}),
         "unreadable": list(result.unreadable),
         "volatile": result.volatile,
         "projects": [
@@ -2143,6 +2167,13 @@ def _print_places(report: PlacesReport, *, everything: bool) -> None:
 
 def _print_project_sync(result: ProjectSyncResult, *, applied: bool) -> None:
     plan = result.plan
+    if result.native_counts:
+        projects, bindings = result.native_counts
+        print(f"SQLite (read-only): {projects} projects, {bindings} assigned chats. Local metadata protected.")
+        for folder in result.missing_roots:
+            print(f"  MISSING_FOLDER | {folder}")
+        for peer, tid, name, status in result.native_notes:
+            print(f"  {status}: {tid} -> {name!r} ({peer})")
     print(f"Projects on {result.machine}, from: {', '.join(result.pending) or 'no new list from another machine'}")
     for name in result.unreadable:
         print(f"  not believed: {name}")
@@ -2172,7 +2203,7 @@ def _print_project_sync(result: ProjectSyncResult, *, applied: bool) -> None:
     if applied:
         print(f"  written: {result.written}; this machine's list published: {'yes' if result.published else 'unchanged'}")
     else:
-        if not plan.writes:
+        if not plan.writes and not result.review:
             print("  Nothing to change here.")
         if result.volatile:
             print("  Codex is running: this is a preview. Close Codex, preview again, then apply.")
@@ -2181,6 +2212,10 @@ def _print_project_sync(result: ProjectSyncResult, *, applied: bool) -> None:
             f"  Apply with: codexsync projects sync --confirm-plan {plan.plan_id} "
             "(also publishes this machine's list for the others)"
         )
+    if result.native_counts and any(
+        "NOT_REGISTERED_LOCALLY" in item.codes for item in plan.items
+    ):
+        print("  Review and confirm missing projects with 'projects import --source-machine <peer>'.")
 
 
 def _print_handoff_status(status: HandoffStatus) -> None:
@@ -2307,7 +2342,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in {"plan", "sync", "restore"}:
             try:
                 cfg_for_verbose = load_config(config_path)
-                _configure_file_logging(cfg_for_verbose, verbose=args.verbose)
+                preview = args.command == "plan" or (
+                    args.command == "sync" and not args.apply
+                    and (args.dry_run or cfg_for_verbose.sync.dry_run_default)
+                )
+                if not (preview and cfg_for_verbose.sync.require_sqlite_registry):
+                    _configure_file_logging(cfg_for_verbose, verbose=args.verbose)
                 _emit_verbose_process_snapshot(args.verbose, cfg_for_verbose)
             except ConfigError:
                 # Preserve existing behavior: detailed config errors are handled below.
@@ -2905,6 +2945,59 @@ def main(argv: list[str] | None = None) -> int:
             )
             label = "Session transfer dry-run finished" if args.dry_run else "Session transfer finished"
             print(f"{label}. branches={written}")
+            return int(ExitCode.OK)
+
+        if args.command == "projects" and args.projects_command in {"import-preview", "import"}:
+            from dataclasses import asdict
+            from unicodedata import category
+
+            preview = preview_project_import(config_path, source_machine=args.source_machine)
+            if getattr(args, "as_json", False):
+                payload = asdict(preview)
+                for item, data in zip(preview.projects, payload["projects"], strict=True):
+                    data["ready"] = item.ready and not preview.volatile
+                print(json.dumps(payload))
+            else:
+                def safe_text(value: str) -> str:
+                    return "".join(
+                        ascii(char)[1:-1] if category(char) in {"Cc", "Cf"} else char for char in value
+                    )
+
+                print(f"Project import preview from {safe_text(preview.source)} to {safe_text(preview.target)}")
+                if preview.volatile:
+                    print("  Codex is running or its process state is unknown. This preview is provisional.")
+                if not preview.projects:
+                    print("  No pending projects or assignments.")
+                for item in preview.projects:
+                    action = "CREATE_PROJECT" if item.create_project else "EXISTING_PROJECT"
+                    findings = " " + ", ".join(item.codes) if item.codes else ""
+                    readiness = "READY" if item.ready and not preview.volatile else "REVIEW_REQUIRED"
+                    print(f"  {readiness} {action} {safe_text(item.name)} ({safe_text(item.project_key)}){findings}")
+                    for root in item.roots:
+                        print(f"    {root.status} {safe_text(root.destination or root.source)}")
+                    for chat in item.chats:
+                        print(f"    {chat.status} {safe_text(chat.thread_id)}")
+                if any(chat.status == "WAITING_FOR_INDEX" for item in preview.projects for chat in item.chats):
+                    print("  With Codex closed, run 'sessions catalogue' and follow its confirmation instructions.")
+                    print("  Start Codex, wait for the chats to appear, then close it and review the import again.")
+                if args.projects_command == "import-preview" or args.dry_run:
+                    print("  Preview only. Use projects import --source-machine <peer> to confirm.")
+                elif preview.volatile:
+                    raise FailSafeError("Close Codex before importing projects.")
+                elif any(item.ready for item in preview.projects):
+                    print("Only READY projects will be processed.")
+                    print("Codex will have access to the listed folders. Missing folders will be created.")
+                    if not sys.stdin.isatty() or not sys.stdout.isatty():
+                        raise FailSafeError("Review and confirm the import in an interactive terminal.")
+                    answer = input("Back up, register projects and assign chats? [y/N] ")
+                    if answer.strip().lower() not in {"y", "yes"}:
+                        print("Import cancelled.")
+                        return int(ExitCode.OK)
+                    backup = apply_project_import(config_path, preview.source, preview.plan_id)
+                    print(f"Desktop catalogue verified. Backup saved to {backup}")
+                    print("Start Codex and check the sidebar.")
+                elif preview.projects:
+                    raise FailSafeError("No projects are ready for import.")
             return int(ExitCode.OK)
 
         if args.command == "projects" and args.projects_command == "files":

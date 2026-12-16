@@ -359,6 +359,7 @@ def parse_config_text(text: str, *, base_dir: Path, source: str = "<config text>
         scope=str(sync_raw.get("scope", "full")).strip().lower(),
         close_codex=_bool_value(sync_raw, "close_codex", False, "sync.close_codex"),
         removed_projects=str(sync_raw.get("removed_projects", "ask")).strip().lower(),
+        require_sqlite_registry=_bool_value(sync_raw, "require_sqlite_registry", False, "sync.require_sqlite_registry"),
         session_mode=(
             str(sync_raw.get("session_mode")).strip().lower()
             if sync_raw.get("session_mode") is not None

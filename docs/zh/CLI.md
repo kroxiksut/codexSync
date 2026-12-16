@@ -63,6 +63,7 @@ exe 究竟是什么版本。在任何命令或子命令后加 `-h` 会打印它�
 | `chats list` / `chats tree` | 否 | 查找对话，看每个对话属于哪个项目 | [项目](PROJECTS.md#对话) |
 | `chats move` | **是** | 把选定的对话放到一个项目下 | [项目](PROJECTS.md#把对话移到某个项目) |
 | `projects sync` | **是** | 把其他电脑的项目列表合并到本机，再发布本机的列表（不带 `--confirm-plan` 时只是预览） | [项目](PROJECTS.md#机器之间的项目) |
+| `projects import` | **是** | 确认导入 SQLite 项目和聊天分配。使用 `--dry-run` 预览。 | [导入项目](PROJECTS.md#从-sqlite-注册表导入项目) |
 | `projects files` | 否 | 本机的项目文件夹是否包含其他机器上次的内容 | [项目](PROJECTS.md#项目文件夹) |
 | `projects places` | 否 | 其他机器的每个项目在本机的位置，以及本机已得到的回答 | [项目](PROJECTS.md#在另一种操作系统上) |
 | `projects removed` | 仅共享文件夹 | 在本机 Codex 中移除的项目（等待答复）以及在其他机器上有意移除的项目；`--everywhere` 或 `--bring-back` 答复本机移除的项目 | [项目](PROJECTS.md#在-codex-中移除的项目) |

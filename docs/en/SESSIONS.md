@@ -278,8 +278,10 @@ leaves the rebuild marked as running, and Codex then does not start at all
 (it shows "could not load your organization's settings"); `codexsync codex
 check` finds that and `codex repair` puts it right — see
 [When Codex does not start](RECOVERY.md#when-codex-does-not-start). codexSync
-never writes a chat into the catalogue itself. `doctor` reports the same count
-as `session_visibility`; `not_listed=0` means every chat is visible.
+leaves new chat rows to Codex. The sync summary counts distinct local chats
+missing from the catalogue and excludes known agent subthreads. The rebuild
+preview lists the files it is based on. For projects waiting for these chats,
+see the [import guide](PROJECTS.md#import-projects-with-the-sqlite-registry).
 
 A chat's **name** is not in its file either: Codex keeps it only in that
 catalogue, so a carried chat first shows its first message. Each machine

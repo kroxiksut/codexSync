@@ -89,6 +89,14 @@ owner that removes files from it on its own schedule. A path written with the
 | `[safety]` | Fixed: Codex must be stopped, uncertainty aborts | not editable |
 | `[state]` | Where the sync manifest lives | — |
 
+## SQLite project import
+
+Set `[sync] require_sqlite_registry = true` in the configuration used on
+each machine for this workflow. Set `[state_backup] root_dir` to a local
+folder outside the Codex state and the shared workspace. The receiving
+machine uses it for the verified backup required by import. Review mapped
+destination paths before confirming. See [Import projects](PROJECTS.md#import-projects-with-the-sqlite-registry).
+
 ## `[[path_mappings]]`
 
 A machine handoff usually changes paths: a project lives in `D:/Projects/atlas`

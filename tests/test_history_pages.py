@@ -240,7 +240,7 @@ class PagePlanTests(_Sandbox):
 
         if not ZSTD_READABLE:
             self.skipTest("this Python has no compression.zstd (added in 3.14)")
-        from compression import zstd
+        from codexsync.jsonl_codec import _zstd as zstd
 
         self.write(self.local, BASE_REL + ".zst", zstd.compress(_base(5)))
         self.write(self.cloud, BASE_REL, _base(5))

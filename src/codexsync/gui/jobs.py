@@ -51,6 +51,8 @@ JOB_KINDS = (
     "project_move_scan",
     "project_move",
     "project_files",
+    "project_import_preview",
+    "project_import",
     "project_places",
     "project_place",
     "project_removals",

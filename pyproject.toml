@@ -49,6 +49,7 @@ dependencies = []
 # is a second shell over the same core, so it is an extra: `pip install
 # codexsync` never pulls Qt, and removing PySide6 leaves every command working.
 [project.optional-dependencies]
+zstd = ["backports.zstd>=1.1; python_version < '3.14'"]
 gui = ["PySide6>=6.6"]
 
 [project.urls]

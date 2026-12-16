@@ -422,7 +422,7 @@ class InPlaceApplyTests(unittest.TestCase):
     @unittest.skipUnless(ZSTD_READABLE, "this Python has no compression.zstd (added in 3.14)")
     def test_a_compressed_chat_continued_elsewhere_becomes_plain_and_the_zst_is_backed_up(self) -> None:
         # CS-430: Codex keeps `x.jsonl.zst` while its row names `x.jsonl`.
-        from compression import zstd
+        from codexsync.jsonl_codec import _zstd as zstd
 
         relative = "sessions/2026/09/27/rollout-s1.jsonl"
         plain = self._branch(self.local_dir, relative, "s1", ["one"])

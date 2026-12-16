@@ -154,7 +154,7 @@ class ArchiveMoveApplyTests(_Machine):
     def test_a_compressed_chat_archived_elsewhere_follows_into_the_archive(self) -> None:
         # Codex keeps `x.jsonl.zst` while its row names `x.jsonl`; read as two
         # paths, the move was refused as `CATALOG_PLACES_ELSEWHERE` (CS-430).
-        from compression import zstd
+        from codexsync.jsonl_codec import _zstd as zstd
 
         plain = self.branch(self.local_dir, ACTIVE_PATH, ["one", "two"])
         packed = plain.with_name(plain.name + ".zst")

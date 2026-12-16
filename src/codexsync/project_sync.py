@@ -1258,6 +1258,17 @@ def project_root_rules(
                 continue
             there = project_root_paths(ELECTRON_V2_SCHEMA, entry)
             here = project_root_paths(schema_id, mine)
+            # A single moved root of a multi-root native project, not a
+            # general inference based on position or the name of a folder.
+            if peer.schema_id == "sqlite-registry-v1" and len(there) == len(here) > 1:
+                changed = [(a,b) for a,b in zip(there,here) if root_key(a) != root_key(b)]
+                if len(changed) != 1:
+                    continue
+                a,b = changed[0]
+                if (root_key(a).replace(chr(92),"/").split("/")[-1] !=
+                        root_key(b).replace(chr(92),"/").split("/")[-1]):
+                    continue
+                there,here = (a,), (b,)
             if len(there) != 1 or len(here) != 1 or root_key(there[0]) == root_key(here[0]):
                 continue
             if path_flavor(there[0]) is None or path_flavor(here[0]) is None:

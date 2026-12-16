@@ -281,7 +281,7 @@ class TasksDialog(QDialog):
 
     def _filter_items(self) -> None:
         self.items_proxy.category = self.items_filter.currentData()
-        self.items_proxy.invalidateFilter()
+        self.items_proxy.invalidate()
 
     def _filter_events(self) -> None:
         self.events_proxy.category = self.events_filter.currentData()

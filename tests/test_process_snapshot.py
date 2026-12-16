@@ -80,15 +80,21 @@ class ProcessSnapshotTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "requires the native Windows process APIs")
     def test_windows_samples_do_not_spawn_console_tools(self) -> None:
-        self.cfg.process_detection.process_names = [Path(sys.executable).name]
+        # A Microsoft Store venv can report python.exe as sys.executable
+        # even though this PID belongs to the separate python3.x.exe image.
+        image = ctypes.create_unicode_buffer(32768)
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        length = kernel.GetModuleFileNameW(None, image, len(image))
+        self.assertTrue(0 < length < len(image), "Could not read the running interpreter's image path")
+        self.cfg.process_detection.process_names = [Path(image.value).name]
         gate = _make_safety_gate(self.cfg)
         with patch("codexsync.process_detector.subprocess.run", side_effect=AssertionError("console tools")):
             decision = gate.check(OperationKind.SYNC, final=True)
             snapshot = collect_process_snapshot(self.cfg)
         self.assertEqual(decision.process_state, ProcessState.RUNNING)
-        interpreter = next(proc for proc in snapshot.main_processes if proc.pid == os.getpid())
-        self.assertTrue(any(os.path.samefile(interpreter.program, exe)
-                            for exe in (sys.executable, sys._base_executable)))
+        interpreters = [proc for proc in snapshot.main_processes if proc.pid == os.getpid()]
+        self.assertEqual(len(interpreters), 1, "The snapshot must include this interpreter's PID")
+        self.assertEqual(os.path.normcase(interpreters[0].program), os.path.normcase(image.value))
 
     def _kernel32(self, name="ChatGPT.exe"):
         def first(_snapshot, entry):

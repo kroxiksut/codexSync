@@ -81,6 +81,16 @@ cd codexSync
 pip install -e ".[gui]"
 ```
 
+### 从源码构建 Windows 程序
+
+在仓库根目录运行以下命令。生成的 `dist\codexsync-gui.exe` 可替换 `Program Files\CodexSync` 中现有的程序。替换前关闭 CodexSync，配置路径保持不变。
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e '.[gui,zstd]' pyinstaller
+.\.venv\Scripts\python.exe -m PyInstaller --clean --noconfirm codexsync-gui.spec
+```
+
 ### 在 Linux 上
 
 下面每种方式都可行，没有「首选」——按机器情况选择。有 root 和 `apt` 或 `dnf`，用软件包；
@@ -195,8 +205,7 @@ codexsync -c config.toml sync --apply     # Codex 必须已关闭
   运行时行为 —— 每一种都以代码报告出来，而不是近似处理。
 - **先出计划，再按标识确认。** 每条会写入的命令都先给出计划或试运行，并且只执行你
   原样报回的那个计划标识。其间只要有任何变动，标识就不再匹配，也就什么都不会写入。
-- **只碰 Codex 的文件，并且边界很窄。** codexSync 不使用 Codex API，不读取令牌，
-  从不强制结束 Codex；对 Codex 的 SQLite 只做[它不做什么](#它不做什么)中列出的三处修改。
+- **写入边界。** 同步使用本地文件。SQLite 导入需要确认和经过验证的备份。[导入项目](PROJECTS.md#从-sqlite-注册表导入项目)
 - 内核与命令行**零运行时依赖**。
 
 ## 交接流程
@@ -218,10 +227,7 @@ codexSync 假定机器之间有严格的先后顺序：
 - 不提取令牌：交接之后请重新登录 Codex。
 - 从不强制结束 Codex。设置 `[sync] close_codex = true` 时，同步会以正常方式请求桌面应用退出，
   并且只在进程检查确认它已停止之后才写入；它没有退出时，什么都不写。
-- 对 Codex 的 SQLite 数据库只做三处有限的修改，每一处都在 Codex 关闭、备份经过校验并且确有
-  需要时进行：Codex 聊天列表的重建状态（`backfill_state`）——在你请求时设为“重建”，在重建卡住、
-  Codex 无法启动时设回“已完成”（`D-032`）——为本机没有名称的对话设置另一台机器显示的名称，以及为在另一台机器上归档或取消归档的对话更新它在 Codex 列表中的位置和归档标记（`D-035`）。从不创建或删除对话记录，从不改写 `session_index.jsonl`，
-  也从不修改项目记录。
+- Codex 关闭后，常规操作可以更新重建状态、缺失的聊天名称和归档位置。确认 SQLite 导入后可以添加项目并分配尚未归属的聊天。新的聊天记录由 Codex 自行创建。[导入项目](PROJECTS.md#从-sqlite-注册表导入项目)
 - 没有实时同步：同一时间只有一台机器在工作。
 - 不检查云客户端，也不检查云文件夹的剩余空间。
 

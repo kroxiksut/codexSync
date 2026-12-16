@@ -178,6 +178,8 @@ codexsync-gui -c config.toml       # 或者：python -m codexsync.gui -c config.
 
 ## 项目
 
+**导入项目**会显示 SQLite 项目、目标文件夹和等待索引的聊天。[导入项目](PROJECTS.md#从-sqlite-注册表导入项目)
+
 ![项目](../screenshots/zh/07-projects.png)
 
 各个项目、它们的根目录，以及按原因统计的对话数（已固定、按路径、仅按规则），外加不属于

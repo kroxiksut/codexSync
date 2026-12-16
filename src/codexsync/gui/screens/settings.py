@@ -90,6 +90,7 @@ TABS: tuple[tuple[str, tuple[Field, ...]], ...] = (
         Field("conflict", "policy", "choice", "prefer_newer_mtime", ("prefer_newer_mtime", "prefer_local", "prefer_cloud", "manual_abort")),
         Field("conflict", "report_conflicts", "bool", True),
         Field("sync", "dry_run_default", "bool", True),
+        Field("sync", "require_sqlite_registry", "bool", False),
         Field("targets", "include_roots", "lines", []),
         Field("filters", "exclude_globs", "lines", []),
         # What a project folder without git tells the other machines (D-038).

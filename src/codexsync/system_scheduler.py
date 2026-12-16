@@ -867,7 +867,9 @@ def _installed_command(root: ElementTree.Element) -> tuple[str, ...] | None:
         # `<Command>` is written by `quote_windows_argument`, so a program path
         # containing a space arrives quoted; reading it back as-is would name a
         # file that cannot exist and call every task broken.
-        program = _split_arguments(command)
+        # The XML Command field denotes exactly one executable. Some
+        # task providers return the path without quoting its spaces.
+        program = _split_arguments(command) if command.startswith('"') else (command,)
         arguments = _child_text(action, "Arguments") or ""
         return (*program, *_split_arguments(arguments)) if program else None
     return None

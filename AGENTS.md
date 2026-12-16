@@ -19,19 +19,25 @@ the way.
 
 ## Constraints
 
-* Only operate on local files; no Codex APIs, no network interception
+* Only operate on local files and do not intercept network traffic. Production
+  sync does not call Codex APIs. The project import experiment may use a local
+  App Server over stdio with synthetic profiles, as described in `AI_RULES.md`.
 * Do not extract credentials or tokens (`auth.json` is never copied, at any depth)
 * Do not modify Codex binaries
 * Do not check cloud client process state or free space on cloud storage
 * Never terminate Codex by force. With `[sync] close_codex = true` a sync may
   *ask* the desktop app to quit (`D-029`) and refuses if it does not
-* Codex's SQLite is written in exactly three narrow places, with Codex closed,
+* Ordinary operations write Codex's SQLite in three narrow places, with Codex closed,
   inside the mutation envelope: the `backfill_state` row -- `pending` when a
   person asks Codex to rebuild its chat list (`D-024`), back to `complete` when
   a rebuild is stuck (`codex repair`, `D-032`) -- `threads.name` where it
   is unset (`D-025`), and `rollout_path`/`archived`/`archived_at` of a chat
   whose file an archive move left elsewhere (`D-035`). A sync never asks for a rebuild. Never a `threads` row,
-  never project records, never `session_index.jsonl`
+  never project records during ordinary sync, never `session_index.jsonl`
+* The separate confirmed `projects import` command is an explicit
+  exception for confirmed additions to the paired SQLite catalogues. Require
+  a strict preview, a verified local backup, an exclusive operation lock and
+  closed Codex. Never replace an existing chat assignment or remove a project.
 
 ## Sync model
 

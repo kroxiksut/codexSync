@@ -76,6 +76,10 @@ private_staging_dirs = []
 | `[safety]` | 固定不变：Codex 必须已停止，不确定就中止 | 不可编辑 |
 | `[state]` | 同步清单放在哪里 | — |
 
+## SQLite 项目导入设置
+
+启用 `[sync] require_sqlite_registry = true`，并将 `[state_backup] root_dir` 设为 Codex 状态目录和共享工作区之外的本地目录。 [导入项目](PROJECTS.md#从-sqlite-注册表导入项目)
+
 ## `[[path_mappings]]`
 
 换机通常会改变路径：一个项目在台式机上位于 `D:/Projects/atlas`，在笔记本上位于

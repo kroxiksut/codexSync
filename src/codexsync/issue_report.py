@@ -191,6 +191,15 @@ def _chat_list(local_dir: Path, catalog) -> dict:
 def _global_state(
     local_dir: Path, max_state_bytes: int, *, global_state: GlobalStateObservation | None = None,
 ) -> dict:
+    from . import native_registry
+    from .exceptions import FailSafeError
+    if native_registry.active(local_dir):
+        try:
+            view = native_registry.read(local_dir, strict=True)
+        except FailSafeError:
+            return {"present": True, "schema": "SQLite", "status": "FAIL"}
+        return {"present": True, "schema": "SQLite", "status": "PASS",
+                "projects": len(view.projects), "bindings": len(view.bindings), "codes": []}
     if global_state is None:
         global_state = observe_global_state(local_dir / ".codex-global-state.json", max_state_bytes)
     if global_state.status is GlobalStateStatus.MISSING:

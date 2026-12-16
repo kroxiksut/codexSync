@@ -10,10 +10,7 @@
 [对话归属](GUI.md#对话归属)和[项目](GUI.md#项目)两个页面。
 
 > [!NOTE]
-> Codex 同时还把项目放在 `state_*.sqlite` 里，而 codexSync 从不修改其中的项目记录。因此搬移项目或
-> 重新指定根目录只会改写 `.codex-global-state.json` 中的根目录，删除或合并项目则根本
-> 不提供。`doctor` 每次运行都会报告这一点
-> （[实验](../dev/experiments/project-registry-contract.md)，英文）。
+> 同步传递项目列表。在接收电脑上确认 SQLite 导入后，Codex 才会注册所选项目和聊天分配。
 
 ## 对话
 
@@ -60,7 +57,21 @@ codexsync -c config.toml chats move --chat 3f9c2e71 --to Atlas --confirm <计划
   先做经过校验的完整备份，替换前紧接着重新检查进程，之后任何环节失败都会经过校验地回滚。
 - `--dry-run` 会执行全部检查，并且不写入任何内容。
 
+## 从 SQLite 注册表导入项目
+
+[设置严格 SQLite 校验和本地备份目录](CONFIGURATION.md#sqlite-项目导入设置).
+
+1. 关闭源电脑上的 Codex，运行同步并等待共享文件夹更新完成。
+2. 保持接收电脑上的 Codex 关闭并运行同步。打开**导入项目**，选取来源并检查目标路径。
+3. 如果聊天在等待索引，请打开 **Codex 聊天列表**，准备并请求重建。启动 Codex，等待聊天出现。
+4. 关闭 Codex，返回导入列表并刷新。选择已就绪的项目并确认。codexSync 写入前会验证备份，并创建已确认的缺失文件夹。
+5. 打开 Codex 并检查侧边栏中的项目和聊天。
+
+在交互式终端中也可运行 `projects import --source-machine <peer>`。使用 `--dry-run` 预览。曾在本机移除的项目会被阻止。不同项目可以共享同一个源文件夹。如果不同的源文件夹映射到同一目标，请检查路径。
+
 ## 机器之间的项目
+
+此流程适用于 JSON 注册表。
 
 Codex 的侧边栏——项目、它们的顺序、哪些被置顶，以及显式绑定把哪些对话放在某个项目下——属于
 `.codex-global-state.json`。这个文件里还有只属于一台电脑的内容（窗口位置、远程控制标识、迁移
@@ -86,8 +97,7 @@ codexsync -c config.toml projects sync --confirm-plan <id>    # Codex 关闭：�
 ```
 
 写入与全局状态的其他任何修改走同一套流程：Codex 关闭、先做经过验证的备份，出错时可通过
-[`recover`](RECOVERY.md#被中断的写操作) 回滚。Codex 还把项目保存在 `state_*.sqlite` 中，codexSync
-从不修改其中的项目记录；侧边栏以 JSON 文件为准。
+[`recover`](RECOVERY.md#被中断的写操作) 回滚。此模式下侧边栏以 JSON 文件为准。
 
 ### 在 Codex 中移除的项目
 

@@ -40,7 +40,10 @@ import zlib
 try:  # Python 3.14+
     from compression import zstd as _zstd
 except ImportError:  # pragma: no cover - depends on the interpreter
-    _zstd = None
+    try:
+        from backports import zstd as _zstd
+    except ImportError:
+        _zstd = None
 
 #: Whether this interpreter reads zstd: the standard library has it from
 #: Python 3.14 on (`compression.zstd`), and the core takes no dependency.

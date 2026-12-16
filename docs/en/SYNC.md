@@ -265,10 +265,10 @@ loaded. It never asks Codex to rebuild its chat list (`D-032`): `sessions
 catalogue` or *Recovery → Codex state* does, when you can leave Codex open
 until it finishes.
 
-**Projects.** Last, the project list is merged: projects the other machine has
-are added here, nothing is removed, and the other machine's pins and order are
-taken for the projects both have. See
-[Projects → Projects between machines](PROJECTS.md#projects-between-machines).
+**Projects.** For the SQLite registry, sync publishes and compares project
+lists. Use **Import projects** on the receiving machine to review and confirm
+missing projects and chat assignments. The JSON registry uses its existing
+merge workflow. See [Projects and chats](PROJECTS.md).
 **Synchronise** in the window runs this same full sync.
 
 ## History
