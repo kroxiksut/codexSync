@@ -204,6 +204,7 @@ class MainWindow(QMainWindow):
         #: an older generation built its result from the previous rules, and
         #: is not delivered as if it had not (see `run`).
         self._generation = 0
+        self.import_dialog = None
         self._activity_timer = QTimer(self)
         self._activity_timer.setInterval(1000)
         self._activity_timer.timeout.connect(self._update_activity)
@@ -317,6 +318,9 @@ class MainWindow(QMainWindow):
             if current:
                 self._render_pages(self._watching(kind, page))
             self._update_activity()
+            if (current and generation == self._generation and kind == "full_sync"
+                    and outcome.ok and getattr(outcome.value, "project_review", ())):
+                self.review_imports()
 
         def report(phase: str, count: int, total: int) -> None:
             if not self._jobs_book.report(key[0], phase, count, total):
@@ -340,6 +344,17 @@ class MainWindow(QMainWindow):
             # The other pages offering this work are busy from now on.
             self._render_pages(self._watching(kind, page))
             self._update_activity()
+
+    def review_imports(self) -> None:
+        from .screens.project_import import ProjectImportDialog
+
+        if self.import_dialog is not None or self.busy("full_sync"):
+            return
+        dialog = ProjectImportDialog(self)
+        self.import_dialog = dialog
+        dialog.finished.connect(lambda: setattr(self, "import_dialog", None))
+        dialog.open()
+        dialog.load()
 
     def busy(self, kind: str) -> bool:
         """Is work of ``kind`` running for the pages of the config open now?"""

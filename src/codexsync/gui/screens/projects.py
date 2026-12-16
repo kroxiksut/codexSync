@@ -127,6 +127,9 @@ class ProjectsScreen(Screen):
         self.refresh_button = button(self.t("action.refresh"))
         self.refresh_button.clicked.connect(self.refresh)
         self.banner.actions.addWidget(self.refresh_button)
+        self.import_button = button(self.t("projects.import.open"))
+        self.import_button.clicked.connect(self.host.review_imports)
+        self.banner.actions.addWidget(self.import_button)
         # The banner's "pin them from Chat bindings" comes with the way there.
         self.lost_button = button(self.t("projects.lost.open"))
         self.lost_button.clicked.connect(lambda: self.host.go_to("chats"))
@@ -146,11 +149,8 @@ class ProjectsScreen(Screen):
         self.projects.customContextMenuRequested.connect(self._project_menu)
         inner.addWidget(self.projects, stretch=1)
 
-        # Only what can actually be done today. Deleting, merging and
-        # repointing a project wait for `PROVEN_PROJECT_REGISTRY`: Codex keeps
-        # projects in `state_5.sqlite` as well, and codexSync does not write
-        # there, so a button for any of them would be a button that might do
-        # nothing at all. A dead button is worse than no button.
+        # Confirmed imports are additive. Deleting, merging and repointing
+        # projects still wait for PROVEN_PROJECT_REGISTRY.
         self.show_chats_button = button(self.t("projects.action.show_chats"))
         self.show_chats_button.clicked.connect(self.show_chats)
         self.move_here_button = button(self.t("projects.action.move"))
@@ -980,6 +980,7 @@ class ProjectsScreen(Screen):
         palette = self.palette_
         listing = model.busy or self.shared_busy("chat_list")
         self.refresh_button.setEnabled(not listing)
+        self.import_button.setEnabled(not listing and not self.host.busy("full_sync"))
         self.scan_button.setEnabled(not (model.scan_busy or model.action_busy))
 
         outcome = model.directory

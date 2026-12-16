@@ -562,6 +562,86 @@ class WindowTests(_WindowTestCase):
         self.pump()
         scan.assert_not_called()
 
+    def test_project_import_only_applies_checked_ready_items_from_the_reviewed_plan(self):
+        from PySide6.QtCore import Qt
+        from codexsync.project_import import ImportProject, ImportRoot, ImportChat, ProjectImportPreview
+
+        window, controller = self.make()
+        root = ImportRoot("old", "C:/new", "CREATE_DIRECTORY")
+        items = (
+            ImportProject("empty", "Empty", True, (root,), (), ()),
+            ImportProject("work", "Work", True, (root,), (ImportChat("id", "READY"),), ()),
+            ImportProject("busy", "Busy", True, (root,), (ImportChat("other", "DIFFERENT_PROJECT"),), ()),
+        )
+        plan = ProjectImportPreview("desktop", "laptop", items, "reviewed")
+        controller.project_imports = mock.Mock(return_value=Outcome(value=(plan,)))
+        controller.import_projects = mock.Mock(return_value=Outcome(value=Path("backup.zip")))
+        window.go_to("projects")
+        window.screen("projects").import_button.click()
+        dialog = window.import_dialog
+        self.assertIn("C:/new", dialog.tree.topLevelItem(0).child(0).text(0))
+        self.assertTrue(dialog.tree.topLevelItem(2).isDisabled())
+        dialog.tree.topLevelItem(0).setCheckState(0, Qt.Unchecked)
+        dialog.apply_button.click()
+        controller.import_projects.assert_called_once_with("desktop", "reviewed", ("work",))
+        self.assertIn("backup.zip", dialog.status.text())
+        self.assertFalse(dialog.apply_button.isEnabled())
+        dialog.close()
+
+    def test_import_never_reselects_a_declined_project_when_switching_peers_or_refreshing(self):
+        from PySide6.QtCore import Qt
+        from codexsync.project_import import ImportProject, ImportRoot, ProjectImportPreview
+
+        window, controller = self.make()
+        item = ImportProject("empty", "Empty", True, (ImportRoot("old", "C:/new", "CREATE_DIRECTORY"),), (), ())
+        plans = tuple(ProjectImportPreview(peer, "laptop", (item,), peer) for peer in ("a", "b"))
+        controller.project_imports = mock.Mock(return_value=Outcome(value=plans))
+        window.review_imports()
+        dialog = window.import_dialog
+        dialog.tree.topLevelItem(0).setCheckState(0, Qt.Unchecked)
+        dialog.source.setCurrentIndex(1)
+        self.assertTrue(dialog.apply_button.isEnabled())
+        dialog.source.setCurrentIndex(0)
+        self.assertFalse(dialog.apply_button.isEnabled())
+        dialog.refresh.click()
+        self.assertFalse(dialog.apply_button.isEnabled())
+        dialog.close()
+
+    def test_import_waiting_for_index_links_to_recovery_without_applying(self):
+        from codexsync.project_import import ImportChat, ImportProject, ImportRoot, ProjectImportPreview
+
+        window, controller = self.make()
+        item = ImportProject("work", "Work", True, (ImportRoot("old", "C:/new", "EXISTS"),),
+                             (ImportChat("chat", "WAITING_FOR_INDEX"),), ())
+        plan = ProjectImportPreview("desktop", "laptop", (item,), "plan")
+        controller.project_imports = mock.Mock(return_value=Outcome(value=(plan,)))
+        controller.import_projects = mock.Mock()
+        window.review_imports()
+        dialog = window.import_dialog
+        self.assertFalse(dialog.apply_button.isEnabled())
+        with mock.patch.object(window, "go_to") as navigate:
+            dialog.catalogue.click()
+            navigate.assert_called_once_with("recovery", "codex")
+        controller.import_projects.assert_not_called()
+
+    def test_full_sync_offers_project_import_once_and_later_writes_nothing(self):
+        from codexsync.project_import import ImportProject, ImportRoot, ProjectImportPreview
+
+        window, controller = self.make()
+        result = _full_sync_result()
+        result.project_review = ("NOT_REGISTERED_LOCALLY | desktop | Empty | empty",)
+        controller.outcomes["handoff_now"] = Outcome(value=result)
+        item = ImportProject("empty", "Empty", True, (ImportRoot("old", "C:/new", "CREATE_DIRECTORY"),), (), ())
+        plan = ProjectImportPreview("desktop", "laptop", (item,), "reviewed")
+        controller.project_imports = mock.Mock(return_value=Outcome(value=(plan,)))
+        controller.import_projects = mock.Mock()
+        window.go_to("sync")
+        window.screen("sync").start_run(dry_run=False)
+        window.import_dialog.reject()
+        window.screen("sync").render()
+        controller.project_imports.assert_called_once()
+        controller.import_projects.assert_not_called()
+
     def test_the_window_is_titled_with_the_brand_and_has_its_icon(self) -> None:
         window, _ = self.make()
         self.assertEqual(window.windowTitle(), BRAND_NAME)
