@@ -31,7 +31,7 @@ database in rollback mode. Check the preview and backup before retrying.
 The paired probe passed with two original histories and an empty project
 on App Server 0.177.4. The Desktop catalogue in that probe is synthetic.
 The user later confirmed that the projects created by a paired CLI import
-appeared in Codex Desktop on Laptop. The probe does not exercise that sidebar.
+appeared in Codex Desktop on the receiving computer. The probe does not exercise that sidebar.
 
 ## Scope
 
@@ -82,7 +82,7 @@ project requires review. A failed or partial apply must report the effects
 that already happened and preserve the ability to retry.
 
 The CLI can read this proposal now. With the strict SQLite profile enabled,
-run `codexsync -c <config> projects import-preview --source-machine Desktop`
+run `codexsync -c <config> projects import-preview --source-machine desktop`
 on the receiving machine. Use the publishing machine's actual ID. The
 preview includes destination paths, folders that would be created, and
 per-chat readiness. Use `--json` for structured output. It does not start
@@ -100,7 +100,7 @@ The SQLite observation also handles a reused WAL on Windows. The source
 reader validates the current frames, both copies of the shared-index
 header, and the final committed frame before ignoring the old tail.
 The regression uses a real SQLite WAL reset and tests damaged evidence as
-well. A read-only check on Desktop then returned an available thread catalogue
+well. A read-only check on the source computer then returned an available thread catalogue
 after the previous reader had refused its recycled WAL.
 
 ## Desktop acceptance test
@@ -108,15 +108,15 @@ after the previous reader had refused its recycled WAL.
 ### Two-machine pilot
 
 On 2026-12-15 both Windows machines passed preflight without failures.
-A chat in an existing project went from Desktop to Laptop, and a new
-message in the same chat went back to Desktop under the same thread ID.
-On Laptop the proposal included a project with one chat and an empty
-project from Desktop. The proposal identified destination directories to
+A chat in an existing project moved from a desktop to a laptop, and a new
+message in the same chat returned to the desktop under the same thread ID.
+On the laptop the proposal included a project with one chat and an empty
+project from the desktop. The proposal identified destination directories to
 create. The subsequent full sync reported zero added projects and two
 chats whose project was not registered locally. The receiving sidebar
 did not show either project.
 The history handoff passed in this first run. A later confirmed paired CLI
-import made the projects visible on Laptop. The first run used only the
+import made the projects visible on the laptop. The first run used only the
 read-only preview and ordinary sync.
 
 ### Isolated desktop acceptance
