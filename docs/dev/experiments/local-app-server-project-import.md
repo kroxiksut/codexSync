@@ -20,7 +20,7 @@ Use `--dry-run` for a preview. Review every READY project and folder before
 answering yes. Each folder gives Codex access to its contents. New folders
 start empty. Projects marked REVIEW_REQUIRED stay pending.
 
-This experimental command backs up the local profile and adds project IDs,
+This command backs up the local profile and adds project IDs,
 roots, chat assignments and sidebar entries in one SQLite transaction. It
 temporarily switches the main database from WAL to rollback journaling for
 the multi-file commit. It requires one identifiable sidebar order and a

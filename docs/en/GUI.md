@@ -225,6 +225,9 @@ Projects, their roots and their chats counted by reason (pinned, by path, by rul
 only), plus chats under no project. Select a project to **show its chats**,
 **move its folder** or **open the folder**.
 
+- **Import projects** reviews incoming SQLite projects, destination folders
+  and chat assignments. If Codex still needs to index a chat, the dialog links
+  to the chat-list rebuild. Follow the [project import guide](PROJECTS.md#import-projects-with-the-sqlite-registry).
 - **Move its folder…** copies the project into a new folder, verifies every
   file, and only then points Codex at the new root. The old folder is never
   modified or deleted.
