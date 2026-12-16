@@ -40,6 +40,105 @@ class AuditTests(fixtures._Workspace):
             change(home / reg.GLOBAL, "INSERT OR REPLACE INTO settings VALUES ('global',?,?)",
                    (key,json.dumps(value)))
 
+    def paired_import(self):
+        source, origin = self.machine_with_catalog()
+        target, home = self.machine_with_catalog("Laptop", assigned=False)
+        shared = self.root / "shared-root"
+        shared.mkdir()
+        for directory in (origin, home):
+            change(directory / "state_5.sqlite", "DELETE FROM project_roots WHERE position > 0")
+            change(directory / "state_5.sqlite", "UPDATE project_roots SET path=?", (str(shared),))
+            self.desktop(directory)
+        keys = ["10000000-0000-4000-8000-000000000001", "10000000-0000-4000-8000-000000000002"]
+        mapping = {"shared": "Desktop"}
+        for index, key in enumerate(keys):
+            mapping[key] = key
+            change(origin / "state_5.sqlite", "INSERT INTO projects VALUES (?,?,?)", (key, f"New {index}", index+1))
+            change(origin / "state_5.sqlite", "INSERT INTO project_roots VALUES (?,?,0)",
+                   (key, str(self.root / f"destination-{index}")))
+        change(origin / "state_5.sqlite", "UPDATE threads SET project_id=?", (keys[0],))
+        second = "44444444-4444-4444-8444-444444444444"
+        for directory in (origin, home):
+            db = directory / "state_5.sqlite"
+            for tid in (fixtures.TID, second):
+                path = self.session(directory, tid)
+                history = path.rename(path.with_name(f"rollout-2026-09-27T10-00-00-{tid}.jsonl"))
+                change(db, "INSERT OR REPLACE INTO threads(id,rollout_path,archived,project_id) VALUES(?,?,0,?)",
+                       (tid, str(history), keys[0] if directory == origin else None))
+        change(origin / reg.GLOBAL, "UPDATE settings SET value=? WHERE key=?",
+               (json.dumps({"local:" + str(origin): mapping}), reg.HOST_MAP))
+        self.desktop(origin)
+        self.publish(source)
+        db = home / "state_5.sqlite"
+        for table, field in (("projects","created_at_ms"), ("projects","updated_at_ms"),
+                             ("project_idempotency_keys","created_at_ms")):
+            change(db, f"ALTER TABLE {table} ADD COLUMN {field} INTEGER")
+        change(db, "PRAGMA journal_mode=WAL")
+        change(home / reg.GLOBAL, """INSERT INTO settings VALUES
+               ('electron-owner-atoms:test','unified-sidebar-project-order-v1','["codex:project:shared"]')""")
+        plan = app.preview_project_import(target)
+        self.assertEqual([item.project_key for item in plan.projects if item.ready], keys)
+        return target, home, plan, keys, second
+
+    def test_confirmed_import_cancel_and_dry_run_leave_the_profile_untouched(self):
+        from codexsync import cli
+        target, home, plan, _, _ = self.paired_import()
+        before = reg.stamp(home)
+        args = ["-c", str(target), "projects", "import", "--source-machine", plan.source]
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
+                patch("builtins.input", return_value="n") as prompt:
+            self.assertEqual(cli.main(args + ["--dry-run"]), 0)
+            prompt.assert_not_called()
+            self.assertEqual(cli.main(args), 0)
+            prompt.assert_called_once()
+        self.assertEqual(reg.stamp(home), before)
+        self.assertFalse((self.root / "destination-0").exists())
+
+    def test_confirmed_import_rolls_back_both_catalogues_on_final_check_failure(self):
+        from codexsync.desktop_import import commit
+        from unittest.mock import Mock
+        _, home, plan, _, _ = self.paired_import()
+        before = reg.read(home, strict=True)
+        check = Mock(side_effect=[None, None, FailSafeError("Codex started")])
+        with self.assertRaisesRegex(FailSafeError, "Codex started"):
+            commit(home, plan.projects, check, reg.stamp(home))
+        self.assertEqual(reg.read(home, strict=True), before)
+        with contextlib.closing(sqlite3.connect(home / "state_5.sqlite")) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        self.assertFalse((self.root / "destination-0").exists())
+
+    def test_confirmed_import_registers_empty_and_populated_projects_in_both_catalogues(self):
+        target, home, plan, keys, second = self.paired_import()
+        with self.assertRaises(FailSafeError):
+            app.apply_project_import(target, plan.source, "stale")
+        self.assertFalse((self.root / "destination-0").exists())
+        backup = app.apply_project_import(target, plan.source, plan.plan_id)
+        self.assertTrue(zipfile.is_zipfile(backup))
+        view = reg.read(home, strict=True)
+        self.assertEqual(set(view.projects), {"shared", *keys})
+        self.assertEqual(view.bindings[fixtures.TID], keys[0])
+        self.assertEqual(view.bindings[second], keys[0])
+        self.assertTrue((self.root / "destination-1").is_dir())
+        with reg.reader(home / reg.GLOBAL) as settings:
+            values = dict(settings.execute("SELECT key,value FROM settings"))
+            self.assertEqual(json.loads(values["thread-project-assignments"])[fixtures.TID]["projectId"], keys[0])
+            self.assertEqual(json.loads(values["unified-sidebar-project-order-v1"]),
+                             ["codex:project:" + key for key in ["shared", *keys]])
+        self.assertFalse(any(item.project_key in keys for item in app.preview_project_import(target).projects))
+
+    def test_gui_import_is_limited_to_selected_projects_and_rejects_replayed_selection(self):
+        from codexsync.gui.controller import Controller
+        target, home, plan, keys, _ = self.paired_import()
+        controller = Controller(target)
+        self.assertEqual(controller.project_imports().value, (plan,))
+        for invalid in ((), ("unknown",), (keys[0], keys[0])):
+            self.assertFalse(controller.import_projects(plan.source, plan.plan_id, invalid).ok)
+        result = controller.import_projects(plan.source, plan.plan_id, (keys[1],))
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(set(reg.read(home, strict=True).projects), {"shared", keys[1]})
+        self.assertFalse((self.root / "destination-0").exists())
+        self.assertFalse(controller.import_projects(plan.source, plan.plan_id, (keys[0],)).ok)
+
     def test_import_succeeded_but_sidebar_is_still_empty(self):
         cfg,home = self.machine_with_catalog()
         change(home / reg.GLOBAL,"DELETE FROM settings")

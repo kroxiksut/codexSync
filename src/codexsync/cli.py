@@ -20,6 +20,7 @@ from .app import (
     sync_projects,
     place_project,
     project_places,
+    apply_project_import,
     preview_project_import,
     project_removals,
     decide_project_removal,
@@ -1049,6 +1050,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     project_import_preview.add_argument("--source-machine", help="Peer that published the projects")
     project_import_preview.add_argument("--json", dest="as_json", action="store_true")
+    project_import = projects_sub.add_parser(
+        "import", help="Review and confirm an experimental local Desktop import with Codex closed",
+    )
+    project_import.add_argument("--source-machine", required=True, help="Peer that published the projects")
+    project_import.add_argument("--dry-run", action="store_true", help="Show the plan without importing")
     projects_files = projects_sub.add_parser(
         "files",
         help="Whether this machine's project folders hold what other machines last had; writes nothing",
@@ -1476,6 +1482,8 @@ def _print_handoff_result(result) -> None:
         )
     for detail in getattr(result, "project_review", ()):
         print(f"  Review in Codex | {detail}")
+    if any("NOT_REGISTERED_LOCALLY" in detail for detail in getattr(result, "project_review", ())):
+        print("  With Codex closed, review missing projects with 'projects import --source-machine <peer>'.")
     for name in result.steps_not_done:
         print(f"  not done this time, the next sync tries again (the log says why): {name}")
     print(
@@ -2207,7 +2215,7 @@ def _print_project_sync(result: ProjectSyncResult, *, applied: bool) -> None:
     if result.native_counts and any(
         "NOT_REGISTERED_LOCALLY" in item.codes for item in plan.items
     ):
-        print("  Inspect destination folders and chat readiness with `codexsync projects import-preview`.")
+        print("  Review and confirm missing projects with 'projects import --source-machine <peer>'.")
 
 
 def _print_handoff_status(status: HandoffStatus) -> None:
@@ -2939,12 +2947,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{label}. branches={written}")
             return int(ExitCode.OK)
 
-        if args.command == "projects" and args.projects_command == "import-preview":
+        if args.command == "projects" and args.projects_command in {"import-preview", "import"}:
             from dataclasses import asdict
             from unicodedata import category
 
             preview = preview_project_import(config_path, source_machine=args.source_machine)
-            if args.as_json:
+            if getattr(args, "as_json", False):
                 payload = asdict(preview)
                 for item, data in zip(preview.projects, payload["projects"], strict=True):
                     data["ready"] = item.ready and not preview.volatile
@@ -2969,7 +2977,24 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"    {root.status} {safe_text(root.destination or root.source)}")
                     for chat in item.chats:
                         print(f"    {chat.status} {safe_text(chat.thread_id)}")
-                print("  Preview only. Desktop import verification is pending.")
+                if args.projects_command == "import-preview" or args.dry_run:
+                    print("  Preview only. Use projects import --source-machine <peer> to confirm.")
+                elif preview.volatile:
+                    raise FailSafeError("Close Codex before importing projects.")
+                elif any(item.ready for item in preview.projects):
+                    print("Experimental Desktop import. Only READY projects will be processed.")
+                    print("Codex will have access to the listed folders. Missing folders will be created.")
+                    if not sys.stdin.isatty() or not sys.stdout.isatty():
+                        raise FailSafeError("Review and confirm the import in an interactive terminal.")
+                    answer = input("Back up, register projects and assign chats? [y/N] ")
+                    if answer.strip().lower() not in {"y", "yes"}:
+                        print("Import cancelled.")
+                        return int(ExitCode.OK)
+                    backup = apply_project_import(config_path, preview.source, preview.plan_id)
+                    print(f"Desktop catalogue verified. Backup saved to {backup}")
+                    print("Start Codex and check the sidebar.")
+                elif preview.projects:
+                    raise FailSafeError("No projects are ready for import.")
             return int(ExitCode.OK)
 
         if args.command == "projects" and args.projects_command == "files":

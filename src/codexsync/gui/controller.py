@@ -88,6 +88,8 @@ from ..app import (
     load_config,
     sync_staging_notice_needed,
     preview_full_sync,
+    pending_project_imports,
+    apply_project_import,
     preview_path,
     progress_events_folder,
     summarize_full_sync,
@@ -1014,6 +1016,12 @@ class Controller:
             return True
 
         return run(go)
+
+    def project_imports(self) -> Outcome:
+        return run(lambda: pending_project_imports(self._config_path))
+
+    def import_projects(self, source: str, plan_id: str, keys: tuple[str, ...]) -> Outcome:
+        return run(lambda: apply_project_import(self._config_path, source, plan_id, project_keys=keys))
 
     def project_files(self) -> Outcome:
         """Compare this machine's project folders with the others and publish them (D-026).

@@ -1295,6 +1295,63 @@ def preview_project_import(config_path: Path, *, source_machine: str | None = No
     return plan
 
 
+def pending_project_imports(config_path: Path) -> tuple:
+    """Find pending imports even for peers that published only empty projects."""
+    cfg = load_config(config_path)
+    if not cfg.sync.require_sqlite_registry:
+        raise ConfigError("Project import requires the strict SQLite registry profile")
+    board = read_project_board(projects_root(cfg))
+    if board.unreadable:
+        raise FailSafeError("Incomplete project list. Wait for cloud synchronization.")
+    previews = []
+    for peer in board.others(_handoff_machine(cfg)):
+        plan = preview_project_import(config_path, source_machine=peer.machine)
+        if plan.projects:
+            previews.append(plan)
+    return tuple(previews)
+
+
+def apply_project_import(config_path: Path, source_machine: str, confirm_plan: str,
+                         *, project_keys: tuple[str, ...] | None = None) -> Path:
+    """Apply only the ready projects from an explicitly confirmed preview."""
+    from .desktop_import import commit
+
+    cfg = load_config(config_path)
+    _require_mutation_compatible_config(cfg)
+    home = locate_local_state_dir(cfg)
+    gate = _make_safety_gate(cfg)
+    gate.require(OperationKind.PROJECT_SYNC)
+
+    def confirmed():
+        plan = preview_project_import(config_path, source_machine=source_machine)
+        if plan.volatile or plan.plan_id != confirm_plan or load_config(config_path) != cfg:
+            raise FailSafeError("Project import changed. Review the new plan.")
+        ready = [item for item in plan.projects if item.ready]
+        if project_keys is None:
+            return ready
+        selected = [item for item in ready if item.project_key in project_keys]
+        if not selected or len(selected) != len(project_keys):
+            raise FailSafeError("Review the selected projects again.")
+        return selected
+
+    before = native.stamp(home)
+    if not confirmed():
+        raise FailSafeError("No ready project imports")
+    backup = create_state_backup(cfg, gate=gate)
+    LOG.info("Pre-import backup saved to %s", backup.path)
+    with OperationLock(cfg.paths.temp_dir, state_root=home, machine_id=_handoff_machine(cfg),
+                       family="project-import"):
+        items = confirmed()
+        commit(home, items, lambda: gate.require(OperationKind.PROJECT_SYNC, final=True), before)
+        view = native.read(home, strict=True)
+        for item in items:
+            if item.project_key not in view.projects or any(
+                view.bindings.get(chat.thread_id) != item.project_key for chat in item.chats
+            ):
+                raise FailSafeError(f"Import verification failed. Backup saved to {backup.path}")
+    return backup.path
+
+
 def sync_projects(
     config_path: Path,
     *,
