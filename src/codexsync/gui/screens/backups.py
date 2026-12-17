@@ -24,6 +24,14 @@ from .base import Model, Screen
 from .automation import render_copies, start_copy
 from .guardian import _when
 
+#: Rows the list asks for, header aside. Four keep a backup easy to pick in a
+#: window of any size without pushing the restore block below what the default
+#: window shows; a taller window gives the list its spare height, a longer list
+#: scrolls inside.
+BACKUP_LIST_ROWS = (4, 4)
+#: Rows the copies list asks for: what there is, up to five.
+COPIES_LIST_ROWS = (0, 5)
+
 
 class BackupsModel(Model):
     def __init__(self) -> None:
@@ -47,6 +55,13 @@ class BackupsModel(Model):
 
 class BackupsScreen(Screen):
     page = "backups"
+    #: The list, the restore block and the copies do not fit a small window
+    #: together, and squeezed the page drew its Restore button 0 px high, with
+    #: nothing to scroll to it (CS-566). The page scrolls instead, each block
+    #: keeping its whole height; the list is what takes the room a taller
+    #: window leaves.
+    scrollable = True
+    scroll_tail_stretch = False
 
     def build(self) -> None:
         self.banner = Banner()
@@ -56,7 +71,7 @@ class BackupsScreen(Screen):
         self.body.addWidget(self.banner)
 
         self.summary = label()
-        frame, inner = card(self.t("backups.list.title"), self.summary)
+        frame, inner = card(self.t("backups.list.title"), self.summary, wrap_summary=True)
         self.table = table([
             self.t("backups.column.created"),
             self.t("backups.column.machine"),
@@ -65,7 +80,7 @@ class BackupsScreen(Screen):
             self.t("backups.column.size"),
             self.t("backups.column.format"),
             self.t("backups.column.name"),
-        ], selectable=True)
+        ], selectable=True, rows=BACKUP_LIST_ROWS)
         self.table.itemSelectionChanged.connect(self.render)
         inner.addWidget(self.table, stretch=1)
         self.body.addWidget(frame, stretch=1)
@@ -77,8 +92,16 @@ class BackupsScreen(Screen):
             self.target.addItem(self.t(f"backups.target.{target}"), target)
         self.target.setCurrentIndex(max(0, self.target.findData(self.model.target)))
         self.target.currentIndexChanged.connect(self._target_changed)
-        self.selected = label("", "muted")
-        restore_inner.addLayout(row(label(self.t("backups.restore.target")), self.target, self.selected))
+        # A snapshot's name can be longer than the room beside the choice. It
+        # takes what room there is and wraps only then, instead of running
+        # under the window's edge; and since the name is one unbroken word,
+        # which a wrapped label still refuses to be narrower than, it is
+        # allowed to shrink below it.
+        self.selected = label("", "muted", wrap=True)
+        self.selected.setMinimumWidth(1)
+        choice = row(label(self.t("backups.restore.target")), self.target, self.selected, stretch_last=False)
+        choice.setStretch(2, 1)
+        restore_inner.addLayout(choice)
         self.dry_button = button(self.t("action.dry_run"))
         self.dry_button.clicked.connect(lambda: self.restore(dry_run=True))
         self.apply_button = button(self.t("backups.restore.apply"), primary=True)
@@ -91,7 +114,14 @@ class BackupsScreen(Screen):
         copies, copies_inner = card(self.t("automation.backup.title"))
         copies_inner.addWidget(label(self.t("backups.copies.caption"), "muted", wrap=True))
         self.copies_folder = label("", wrap=True)
-        copies_inner.addWidget(self.copies_folder)
+        # Where copies go is this line's subject, so changing it sits beside it.
+        # Three buttons in a row below were wider than the card in a narrow
+        # window and made the page scroll sideways (CS-566).
+        self.copies_configure = button(self.t("backups.copies.configure"))
+        self.copies_configure.clicked.connect(lambda: self.host.go_to("automation", "state_backup.root_dir"))
+        folder_line = row(self.copies_folder, self.copies_configure, stretch_last=False)
+        folder_line.setStretch(0, 1)
+        copies_inner.addLayout(folder_line)
         self.copies_summary = label("", "muted", wrap=True)
         copies_inner.addWidget(self.copies_summary)
         self.copies_table = table([
@@ -99,16 +129,13 @@ class BackupsScreen(Screen):
             self.t("automation.backup.column.size"),
             self.t("automation.backup.column.machine"),
             self.t("automation.backup.column.name"),
-        ])
-        self.copies_table.setMinimumHeight(120)
+        ], rows=COPIES_LIST_ROWS)
         copies_inner.addWidget(self.copies_table)
         self.copy_now = button(self.t("automation.backup.now"), primary=True)
         self.copy_now.clicked.connect(lambda: start_copy(self.host))
         self.copies_refresh = button(self.t("action.refresh"))
         self.copies_refresh.clicked.connect(self.refresh_copies)
-        self.copies_configure = button(self.t("backups.copies.configure"))
-        self.copies_configure.clicked.connect(lambda: self.host.go_to("automation", "state_backup.root_dir"))
-        copies_inner.addLayout(row(self.copy_now, self.copies_refresh, self.copies_configure))
+        copies_inner.addLayout(row(self.copy_now, self.copies_refresh))
         self.copy_status = label("", wrap=True)
         copies_inner.addWidget(self.copy_status)
         self.body.addWidget(copies)
@@ -306,7 +333,9 @@ class BackupsScreen(Screen):
             render_copies(self, automation, self.copies_summary, self.copies_table, self.copy_status)
         else:
             render_copies(self, _NoCopies(automation), self.copies_summary, self.copies_table, self.copy_status)
-        self.copies_table.setVisible(has_folder)
+        # Nothing to list is nothing to keep room for: the line above already
+        # says so, and a table keeps a blank stripe even when it is empty.
+        self.copies_table.setVisible(has_folder and self.copies_table.rowCount() > 0)
 
 
 class _NoCopies:

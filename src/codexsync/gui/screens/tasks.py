@@ -124,6 +124,9 @@ class TasksDialog(QDialog):
         self.items_view.setModel(self.items_proxy)
         self.items_view.horizontalHeader().setStretchLastSection(True)
         self._layout.addWidget(self.items_view, stretch=2)
+        # An empty table with its headers said nothing and took the height the
+        # lists needed (CS-567): it appears with the plan it lists.
+        self.items_view.setVisible(self._task_data is not None)
 
         toggle_events = QPushButton(self.t("tasks.events.title"))
         toggle_events.setCheckable(True)
@@ -156,6 +159,9 @@ class TasksDialog(QDialog):
         self._layout.addWidget(event_panel, stretch=2)
         event_panel.setVisible(False)
         toggle_events.toggled.connect(event_panel.setVisible)
+        # With both lists empty there is nothing left to take the spare height,
+        # and it was spread between every line of the window (CS-567).
+        self._layout.addStretch()
         self._event_revision = -1
 
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
@@ -198,9 +204,18 @@ class TasksDialog(QDialog):
                     if cell is not None:
                         height = cell.sizeHint().height() + 2 * TABLE_CELL_VERTICAL_PADDING + TABLE_CELL_BORDER
                         widget.setRowHeight(row, max(widget.rowHeight(row), height))
-            # The details views share the available space. Keep the first task
-            # readable even when the journal or transfer details are open.
-            widget.setMinimumHeight(header.height() + widget.rowHeight(0) + 2 * widget.frameWidth())
+            # The details views share the available space. Keep every task
+            # readable when they are open, whichever row it is: a failure that
+            # wraps and a sync offering two buttons are taller than the first
+            # row, and a list sized by that first row could never show them
+            # whole (CS-567). Columns wider than the table bring a scroll bar
+            # that takes the height of whatever it covers.
+            tallest = max(widget.rowHeight(row) for row in range(widget.rowCount()))
+            bar = widget.horizontalScrollBar()
+            wider = sum(widget.columnWidth(column) for column in range(widget.columnCount())
+                        if not widget.isColumnHidden(column)) > widget.viewport().width()
+            below = (bar.height() if bar.isVisible() else bar.sizeHint().height()) if wider else 0
+            widget.setMinimumHeight(header.height() + tallest + below + 2 * widget.frameWidth())
 
     def _fit_running_metadata(self) -> None:
         # On a narrow window, put the page and start time under the title so
@@ -237,6 +252,7 @@ class TasksDialog(QDialog):
             else:
                 self._task_data = None
                 self.items_model.set_rows(())
+                self.items_view.hide()
                 self.items_recovery.setVisible(False)
                 self.items_status.setText(self.t("tasks.items.unavailable"))
                 self.items_status.show()
@@ -249,6 +265,7 @@ class TasksDialog(QDialog):
     def set_task_data(self, plan, journal) -> None:
         self._task_data = (plan, journal)
         self._last_item_progress = None
+        self.items_view.show()
         state = journal.state.value if isinstance(journal.state, JournalState) else journal.state
         self.items_model.set_rows(task_rows(plan, journal.failure_params, completed=state == "COMMITTED"))
         running = any(job.kind == "full_sync" for job in self.host.jobs().running.values())

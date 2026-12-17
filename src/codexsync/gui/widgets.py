@@ -16,11 +16,12 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 import itertools
+import math
 import time
 from typing import Any, Callable, Iterable, Sequence
 
-from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QThreadPool, Signal, Slot
-from PySide6.QtGui import QColor, QKeySequence, QShortcut
+from PySide6.QtCore import QEvent, QModelIndex, QObject, QRunnable, QSize, Qt, QThreadPool, Signal, Slot
+from PySide6.QtGui import QColor, QKeySequence, QShortcut, QTextLayout
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractScrollArea,
@@ -319,7 +320,9 @@ def set_tone(widget: QLabel, tone: str | None, palette: theme.Palette) -> None:
 # --- containers -----------------------------------------------------------------
 
 
-def card(title: str | None = None, summary: QLabel | None = None) -> tuple[QFrame, QVBoxLayout]:
+def card(
+    title: str | None = None, summary: QLabel | None = None, *, wrap_summary: bool = False,
+) -> tuple[QFrame, QVBoxLayout]:
     frame = QFrame()
     frame.setObjectName("card")
     layout = QVBoxLayout(frame)
@@ -327,10 +330,17 @@ def card(title: str | None = None, summary: QLabel | None = None) -> tuple[QFram
     layout.setSpacing(10)
     if title is not None or summary is not None:
         header = QHBoxLayout()
-        header.addWidget(label(title or "", "cardTitle"), stretch=1)
+        header.addWidget(label(title or "", "cardTitle"), stretch=0 if wrap_summary else 1)
         if summary is not None:
             summary.setObjectName("cardSummary")
-            header.addWidget(summary)
+            if wrap_summary:
+                # A summary is a sentence, longer in some languages and under a
+                # wider font. Beside the title it made the card wider than its
+                # page, which then scrolled sideways (CS-566). It wraps into
+                # the room there is and keeps its place at the card's right edge.
+                summary.setWordWrap(True)
+                summary.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            header.addWidget(summary, stretch=1 if wrap_summary else 0)
         layout.addLayout(header)
     return frame, layout
 
@@ -461,8 +471,90 @@ class _SortItem(QTableWidgetItem):
         return self.text().casefold() < other.text().casefold()
 
 
-def table(headers: Sequence[str], *, stretch: int | None = None, selectable: bool = False, multi: bool = False) -> QTableWidget:
-    widget = QTableWidget(0, len(headers))
+class RowsTable(QTableWidget):
+    """A table that asks for the height of a given number of its rows.
+
+    A table's own size hint is 192 px whether it is empty or holds forty rows.
+    Inside a scrolling page (`Screen.scrollable`) an empty list then kept room
+    it did not need and a long one got no more than a short one, while what the
+    page is for -- its actions -- sat further down (CS-566). This one asks for
+    its header and its rows, counting at least ``at_least`` and at most
+    ``at_most``. A layout may still give it more (a stretch does), and it
+    scrolls inside whatever it has. Its rows are as tall as a line of their
+    text, whatever the font.
+    """
+
+    #: What `_fit_rows` measures a line of text by: Latin, Cyrillic and CJK.
+    _LINE_SAMPLE = "AaД国"
+
+    def __init__(self, rows: int, columns: int, at_least: int, at_most: int) -> None:
+        super().__init__(rows, columns)
+        self._counted = (at_least, at_most)
+        # What it asks for follows its rows, and a layout hears of a changed
+        # size hint only from updateGeometry(). Of rows leaving, Qt tells the
+        # view by the model's signal alone: it does not call the view's own
+        # `rowsRemoved` there. The model's two signals stand for both ways.
+        self.model().rowsInserted.connect(self._rows_changed)
+        self.model().rowsRemoved.connect(self._rows_changed)
+
+    def _rows_changed(self, *_: QModelIndex) -> None:
+        self.updateGeometry()
+
+    def changeEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        super().changeEvent(event)
+        # A row is as tall as a line of its text. The height Qt gives a row
+        # lags behind a larger font -- it knows nothing of the theme's padding
+        # -- and the text of every cell was cut top and bottom (CS-566).
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._fit_rows()
+
+    def _fit_rows(self) -> None:
+        # One measurement, whatever the number of rows: the height of a line
+        # in the table's font. A CJK fallback font is the taller one, so the
+        # sample carries a character of each script the window speaks.
+        layout = QTextLayout(self._LINE_SAMPLE, self.font())
+        layout.beginLayout()
+        layout.createLine()
+        layout.endLayout()
+        needed = (
+            math.ceil(layout.lineAt(0).height())
+            + 2 * theme.TABLE_CELL_VERTICAL_PADDING
+            + theme.TABLE_CELL_BORDER
+        )
+        header = self.verticalHeader()
+        if header.defaultSectionSize() != needed:
+            header.setDefaultSectionSize(needed)
+            self.updateGeometry()
+
+    def _asked_height(self) -> int:
+        # The font is the stylesheet's only once the table is polished.
+        self.ensurePolished()
+        at_least, at_most = self._counted
+        counted = min(max(self.rowCount(), at_least), at_most)
+        blank = max(0, counted - self.rowCount())
+        header = self.horizontalHeader()
+        return (
+            header.sizeHint().height()
+            + sum(self.rowHeight(row) for row in range(counted - blank))
+            + blank * self.verticalHeader().defaultSectionSize()
+        )
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt's name
+        hint = super().sizeHint()
+        return QSize(hint.width(), self._asked_height())
+
+
+def table(
+    headers: Sequence[str], *, stretch: int | None = None, selectable: bool = False, multi: bool = False,
+    rows: tuple[int, int] | None = None,
+) -> QTableWidget:
+    """An empty table with these headers.
+
+    ``rows`` is ``(at_least, at_most)``: the table then asks for its header and
+    its rows, counting that many of them (`RowsTable`) -- for a list inside a
+    scrolling page, where a plain table would take 192 px whatever it holds.
+    """
+    widget = RowsTable(0, len(headers), *rows) if rows is not None else QTableWidget(0, len(headers))
     widget.setHorizontalHeaderLabels(list(headers))
     widget.verticalHeader().setVisible(False)
     widget.setShowGrid(False)

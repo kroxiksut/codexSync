@@ -469,6 +469,168 @@ class _InlineRunner:
         done(call(progress=progress) if progress is not None else call())
 
 
+# --- drawn whole ----------------------------------------------------------------
+
+
+def _text_of(widget) -> str:
+    text = getattr(widget, "text", None)
+    return str(text())[:40] if callable(text) else ""
+
+
+def _cuts(root, page) -> list[str]:
+    """What a person cannot read or reach inside ``root``, as sentences.
+
+    Named from CS-566, where a page squeezed into a small window drew a button
+    0 px high and its caption 0 px where the text needed 48, and from CS-484,
+    where two lines were drawn over each other. A wrapped label is read whole
+    only if it is as tall as its text needs at its width; a one-line label only
+    if it is as wide as its text; a control only if it is as tall as its size.
+    Nothing may stick out of its parent, where it is painted over or cut, and
+    no two of these are drawn over each other. And nothing may be out of reach:
+    once every scroll area above it is scrolled to it, it lies inside ``page``.
+    """
+    from PySide6.QtCore import QPoint, QRect
+    from PySide6.QtWidgets import (
+        QAbstractItemView, QAbstractScrollArea, QApplication, QComboBox, QLabel, QPushButton, QScrollArea, QWidget,
+    )
+
+    def box(widget: QWidget, ancestor: QWidget) -> QRect:
+        return QRect(widget.mapTo(ancestor, QPoint()), widget.size())
+
+    def shown(widget: QWidget, ancestor: QWidget) -> QRect:
+        """The part of ``widget`` that is on screen: under a scroll area only
+        what its viewport shows, the rest being scrolled out of sight."""
+        rect = box(widget, ancestor)
+        above = widget.parentWidget()
+        while above is not None and above is not ancestor:
+            if isinstance(above, QAbstractScrollArea):
+                rect &= QRect(above.viewport().mapTo(ancestor, QPoint()), above.viewport().size())
+            above = above.parentWidget()
+        return rect
+
+    def in_a_list(widget: QWidget) -> bool:
+        above = widget.parentWidget()
+        while above is not None and above is not root:
+            if isinstance(above, QAbstractItemView):
+                return True
+            above = above.parentWidget()
+        return False
+
+    widgets = [
+        widget for kind in (QLabel, QPushButton, QComboBox) for widget in root.findChildren(kind)
+        if widget.isVisibleTo(root) and not (isinstance(widget, QLabel) and not widget.text())
+    ]
+    # What sits in a table cell is clipped by that table's viewport: a row
+    # scrolled half out of it lies under whatever follows the table, which is
+    # no overlap. `_cut_rows` says whether such a row can be read whole.
+    plain = [widget for widget in widgets if not in_a_list(widget)]
+    found = []
+    for widget in widgets:
+        name = f"{type(widget).__name__} {_text_of(widget)!r}"
+        if isinstance(widget, QLabel) and widget.wordWrap():
+            needed = widget.heightForWidth(widget.width())
+            if widget.height() < needed:
+                found.append(f"{name} is drawn {widget.height()} px high; its text needs {needed}")
+        elif isinstance(widget, QLabel):
+            needed = widget.fontMetrics().horizontalAdvance(widget.text())
+            if widget.width() < needed:
+                found.append(f"{name} is drawn {widget.width()} px wide; its text needs {needed}")
+        elif widget.height() < widget.sizeHint().height():
+            found.append(f"{name} is drawn {widget.height()} px high; it needs {widget.sizeHint().height()}")
+        parent = widget.parentWidget()
+        if parent is not None and not parent.rect().contains(box(widget, parent)):
+            found.append(f"{name} sticks out of its {type(parent).__name__}")
+    QApplication.processEvents()
+    for widget in plain:
+        above = widget.parentWidget()
+        while above is not None and above is not page:
+            if isinstance(above, QScrollArea):
+                above.ensureWidgetVisible(widget, 0, 0)
+            above = above.parentWidget()
+        QApplication.processEvents()
+        if not page.rect().contains(box(widget, page)):
+            found.append(f"{type(widget).__name__} {_text_of(widget)!r} cannot be scrolled into view")
+    for index, first in enumerate(plain):
+        for second in plain[index + 1:]:
+            if first.isAncestorOf(second) or second.isAncestorOf(first):
+                continue
+            if shown(first, root).intersects(shown(second, root)):
+                found.append(
+                    f"{type(first).__name__} {_text_of(first)!r} is drawn over {_text_of(second)!r}"
+                )
+    return found
+
+
+def _cut_rows(table) -> list[str]:
+    """Rows that no scrolling brings into view whole, as sentences (CS-567).
+
+    Each row is scrolled to the middle of its table, as a person would, and
+    every cell of it is then brought into view, sideways too where the columns
+    are wider than the table, with the buttons it carries. A row is also cut
+    when it is shorter than its own text, however it is scrolled.
+    """
+    from PySide6.QtCore import QPoint, QRect
+    from PySide6.QtWidgets import QAbstractItemView, QApplication, QPushButton
+
+    viewport = table.viewport()
+    inside = viewport.rect()
+    found = []
+    was = (table.verticalScrollBar().value(), table.horizontalScrollBar().value())
+    for row in range(table.rowCount()):
+        item = table.item(row, 0)
+        if item is not None and table.rowHeight(row) < table.sizeHintForRow(row):
+            found.append(
+                f"row {row} ({item.text()[:30]!r}) is {table.rowHeight(row)} px high; "
+                f"its text needs {table.sizeHintForRow(row)}"
+            )
+        table.scrollTo(table.model().index(row, 0), QAbstractItemView.PositionAtCenter)
+        QApplication.processEvents()
+        name = repr(item.text()[:30]) if item is not None else ""
+        if table.rowHeight(row) > inside.height():
+            found.append(
+                f"row {row} ({name}) is {table.rowHeight(row)} px high, "
+                f"and no scrolling shows more than a viewport {inside.height()} px high"
+            )
+            continue
+        for column in range(table.columnCount()):
+            if table.isColumnHidden(column):
+                continue
+            table.scrollTo(table.model().index(row, column), QAbstractItemView.EnsureVisible)
+            QApplication.processEvents()
+            item = table.item(row, column)
+            if item is not None:
+                rect = table.visualItemRect(item)
+                if not inside.contains(rect):
+                    found.append(
+                        f"row {row} ({name}): its column {column} is cut: {rect.left()}..{rect.right()} across, "
+                        f"{rect.top()}..{rect.bottom()} down, in a viewport {inside.width()}x{inside.height()}"
+                    )
+                    continue
+            cell = table.cellWidget(row, column)
+            if cell is None:
+                continue
+            for button in cell.findChildren(QPushButton):
+                if button.isHidden():
+                    continue
+                rect = QRect(button.mapTo(viewport, QPoint()), button.size())
+                if not inside.contains(rect) or button.height() < button.sizeHint().height():
+                    found.append(
+                        f"{button.text()!r} in row {row} is cut: {rect.left()}..{rect.right()} across, "
+                        f"{rect.top()}..{rect.bottom()} down, in a viewport {inside.width()}x{inside.height()}"
+                    )
+    table.verticalScrollBar().setValue(was[0])
+    table.horizontalScrollBar().setValue(was[1])
+    QApplication.processEvents()
+    return found
+
+
+def _layout_of(root) -> tuple:
+    """Where every part of ``root`` is at this moment: what `_WindowTestCase.settled` compares."""
+    from PySide6.QtWidgets import QWidget
+
+    return tuple((widget.objectName(), widget.geometry()) for widget in root.findChildren(QWidget))
+
+
 @unittest.skipUnless(_HAS_QT, "PySide6 is an optional extra and is not installed")
 class _WindowTestCase(unittest.TestCase):
     @classmethod
@@ -531,6 +693,22 @@ class _WindowTestCase(unittest.TestCase):
             if time.monotonic() > deadline:
                 return
             time.sleep(0.01)
+
+    def settled(self, state, *, turns: int = 60) -> None:
+        """Turn the loop until ``state()`` comes back the same twice in a row.
+
+        A layout inside a scrolling area runs in more than one turn: its
+        content is first spread over the height the area still has, and only
+        then does the area take the height the content asks for. Measured
+        after one turn, a widget may still be in that half-way state.
+        """
+        last = None
+        for _ in range(turns):
+            self.pump()
+            now = state()
+            if now == last:
+                return
+            last = now
 
     def make(self, language: str = "en", controller: Controller | None = None, *, confirm: bool = True):
         from codexsync.gui.window import MainWindow
@@ -1747,6 +1925,215 @@ class BackupsTests(_WindowTestCase):
         self.assertEqual([call for call in controller.calls if call[0] == "restore"], [])
 
 
+#: A workspace path long enough to wrap the banner in a narrow window.
+_LONG_BACKUP_DIR = "D:/Yandex.Disk/Projects/a-rather-long-name-for-a-workspace/codexSync-workspace/backups"
+_LONG_SNAPSHOT = "laptop-20261213093015Z-0123456789abcdef-sync"
+
+
+def _backup_listing(count: int) -> list[BackupSnapshotInfo]:
+    """``count`` snapshots that may be restored, named long enough to matter."""
+    return [
+        BackupSnapshotInfo(
+            f"{_LONG_SNAPSHOT}-{index:04d}.zip", True, True, False, 159, 734003200,
+            "2026-12-13T09:31:02Z", "desktop-krox", f"2026-12-13T09:{30 + index % 20:02d}:15Z", None,
+        )
+        for index in range(count)
+    ]
+
+
+class BackupsLayoutTests(_WindowTestCase):
+    """CS-566: squeezed into a small window, the Backups page drew its Restore
+    button 0 px high and its caption 0 px where 48 were needed, with nothing
+    to scroll to them; in a window of any size, in every language."""
+
+    #: A failure names every cut, not only the first differing one.
+    maxDiff = None
+
+    def _page(
+        self, language: str, size: tuple[int, int], *, backups, outdated_config: bool = True, used: bool = True,
+    ):
+        """The page as a person leaves it in use -- a copy selected and checked,
+        the copies folder set, a copy just refused, above a long path. With
+        ``used`` off it is the page as it opens: nothing selected, nothing said."""
+        controller = FakeController()
+        controller.outcomes["backups"] = Outcome(value=backups)
+        controller.outcomes["codex_backup_folder"] = Outcome(value=Path("D:/Copies of codex/somewhere"))
+        controller.config_info = lambda: Outcome(value=ConfigInfo(
+            "laptop", ("desktop", "laptop"), None, None, Path("C:/m"), Path(_LONG_BACKUP_DIR),
+            Path("C:/t"), Path("C:/p"),
+        ))
+        if not outdated_config:
+            controller.config_migration = lambda: Outcome(value=(_migration_plan(current=True), ""))
+        window, _ = self.make(language, controller)
+        window.resize(*size)
+        window.go_to("backups")
+        window.show()
+        self.addCleanup(window.hide)
+        screen = window.screen("backups")
+        self.settled(lambda: _layout_of(screen))
+        if backups and used:
+            screen.table.selectRow(0)
+            screen.restore(dry_run=True)
+            screen.copy_now.click()
+        self.settled(lambda: _layout_of(screen))
+        return window, screen
+
+    def test_nothing_is_cut_in_a_small_window_in_any_language_with_an_empty_or_a_full_list(self) -> None:
+        from PySide6.QtWidgets import QScrollArea
+
+        from codexsync.gui.window import MINIMUM_SIZE
+
+        for language in available_languages():
+            for backups in ((), _backup_listing(3)):
+                with self.subTest(language=language, listed=len(backups)):
+                    _window, screen = self._page(language, MINIMUM_SIZE, backups=backups)
+                    self.assertEqual(_cuts(screen, screen), [])
+                    for area in screen.findChildren(QScrollArea):
+                        self.assertEqual(area.horizontalScrollBar().maximum(), 0, "a page is not scrolled sideways")
+
+    def test_in_a_window_shorter_than_the_app_asks_for_the_page_still_shows_all_of_it(self) -> None:
+        """A window maximized on a small screen at a high scale is shorter than
+        the app's own minimum, and the system sizes it to the screen all the same."""
+        from PySide6.QtCore import QPoint, QRect
+        from PySide6.QtWidgets import QPushButton
+
+        from codexsync.gui.window import MINIMUM_SIZE
+
+        for language in available_languages():
+            for backups in ((), _backup_listing(3)):
+                with self.subTest(language=language, listed=len(backups)):
+                    window, screen = self._page(language, MINIMUM_SIZE, backups=backups)
+                    window.setMinimumSize(1, 1)
+                    window.resize(960, 540)
+                    self.settled(lambda: _layout_of(screen))
+                    self.assertLess(window.height(), MINIMUM_SIZE[1], "or the window was not made shorter at all")
+                    self.assertEqual(_cuts(screen, screen), [])
+                    # The page and what frames it -- the notice above, the bar
+                    # below -- share what room there is: neither takes the other's.
+                    page = QRect(screen.mapTo(window, QPoint()), screen.size())
+                    for button in window.findChildren(QPushButton):
+                        if button.isVisibleTo(window) and not screen.isAncestorOf(button):
+                            box = QRect(button.mapTo(window, QPoint()), button.size())
+                            name = repr(_text_of(button))
+                            self.assertFalse(box.intersects(page), f"{name} is drawn over the page")
+                            self.assertTrue(window.rect().contains(box), f"{name} is outside the window")
+                            self.assertGreaterEqual(button.height(), button.sizeHint().height(), f"{name} is squeezed")
+
+    def test_many_backups_neither_cut_the_restore_block_nor_push_its_buttons_out_of_view(self) -> None:
+        from PySide6.QtCore import QPoint, QRect
+        from PySide6.QtWidgets import QScrollArea
+
+        from codexsync.gui.window import DEFAULT_SIZE
+
+        for language in available_languages():
+            for outdated_config in (True, False):
+                with self.subTest(language=language, outdated_config=outdated_config):
+                    _window, screen = self._page(
+                        language, DEFAULT_SIZE, backups=_backup_listing(40), outdated_config=outdated_config,
+                    )
+                    self.assertEqual(_cuts(screen, screen), [])
+                    for area in screen.findChildren(QScrollArea):
+                        area.verticalScrollBar().setValue(0)
+                    self.pump()
+                    for button in (screen.dry_button, screen.apply_button):
+                        self.assertTrue(
+                            screen.rect().contains(QRect(button.mapTo(screen, QPoint()), button.size())),
+                            f"{button.text()!r} is below what the window shows at its default size",
+                        )
+                        self.assertGreater(
+                            screen.table.verticalScrollBar().maximum(), 0,
+                            "a long list scrolls inside its place instead of growing past the restore block",
+                        )
+
+    def test_a_row_of_the_list_is_as_tall_as_a_line_of_its_text_whatever_the_font(self) -> None:
+        """Text larger over the theme's own paddings: a row that kept its height
+        cut the text of every cell, top and bottom."""
+        from codexsync.gui.window import MINIMUM_SIZE
+
+        for language in available_languages():
+            _window, screen = self._page(language, MINIMUM_SIZE, backups=_backup_listing(3))
+            table = screen.table
+            for size in (13, 16):
+                with self.subTest(language=language, font=f"{size}pt"):
+                    table.setStyleSheet(f"QTableView {{ font-size: {size}pt; }}")
+                    self.settled(lambda: _layout_of(screen))
+                    self.assertGreater(table.font().pointSizeF(), 10.5, "or the text was not enlarged at all")
+                    for row in range(table.rowCount()):
+                        self.assertGreaterEqual(
+                            table.rowHeight(row), table.sizeHintForRow(row),
+                            f"row {row} is {table.rowHeight(row)} px high; its text needs {table.sizeHintForRow(row)}",
+                        )
+                    self.assertEqual(_cuts(screen, screen), [])
+
+    def test_the_list_takes_the_room_a_taller_window_offers_and_gives_it_back(self) -> None:
+        from codexsync.gui.window import DEFAULT_SIZE, MINIMUM_SIZE
+
+        # The page as it opens, where a taller window leaves the list some room.
+        window, screen = self._page("ru", MINIMUM_SIZE, backups=_backup_listing(5), used=False)
+        sizes = (MINIMUM_SIZE, DEFAULT_SIZE, (DEFAULT_SIZE[0] + 480, DEFAULT_SIZE[1] + 240), MINIMUM_SIZE)
+        heights = []
+        for size in sizes:
+            with self.subTest(size=size):
+                window.resize(*size)
+                self.settled(lambda: _layout_of(screen))
+                heights.append(screen.table.height())
+                self.assertEqual(_cuts(screen, screen), [])
+                self.assertEqual(screen.table.rowCount(), 5, "a resize keeps what was listed")
+        if len(heights) == len(sizes):
+            self.assertGreater(heights[2], heights[0], "a list takes the room a taller window offers")
+            self.assertEqual(heights[3], heights[0], "and gives it back when the window is small again")
+
+    def test_the_copies_list_is_as_tall_as_what_it_holds_each_time_the_folder_is_read(self) -> None:
+        from codexsync.app import StateBackupEntry
+        from codexsync.gui.window import MINIMUM_SIZE
+
+        def copies(count: int) -> list[StateBackupEntry]:
+            return [
+                StateBackupEntry(f"codex-laptop-20260925T07-{index:02d}00Z.zip", Path(f"C:/c/{index}.zip"), "laptop",
+                                 f"2026-09-25T07:{index:02d}:00Z", 1024 * (index + 1), True)
+                for index in range(count)
+            ]
+
+        # The page opens on an empty folder; each step is what a refresh finds in it.
+        controller = FakeController()
+        controller.outcomes["codex_backup_folder"] = Outcome(value=Path("D:/Copies"))
+        controller.outcomes["codex_backups"] = Outcome(value=[])
+        window, _ = self.make("ru", controller)
+        window.resize(*MINIMUM_SIZE)
+        window.go_to("backups")
+        window.show()
+        self.addCleanup(window.hide)
+        screen = window.screen("backups")
+        table = screen.copies_table
+        for count in (4, 0, 9, 2, 0):
+            with self.subTest(copies=count):
+                controller.outcomes["codex_backups"] = Outcome(value=copies(count))
+                screen.refresh_copies()
+                self.settled(lambda: _layout_of(screen))
+                self.assertEqual(table.rowCount(), count)
+                if not count:
+                    # The line above the list already says there are none.
+                    self.assertFalse(table.isVisibleTo(screen), "an empty folder leaves an empty list to scroll past")
+                    self.assertEqual(_cuts(screen, screen), [])
+                    continue
+                # Whole, without scrolling inside, up to five; never taller than one row more.
+                header = table.horizontalHeader().height() + 2 * table.frameWidth()
+                row = table.rowHeight(0)
+                needed = header + row * min(count, 5)
+                self.assertTrue(
+                    needed <= table.height() <= needed + row,
+                    f"with {count} copies the list is {table.height()} px high, "
+                    f"where its rows need {needed} and one row more is {needed + row}",
+                )
+                inside = table.viewport().rect()
+                for index in range(min(count, 5)):
+                    self.assertTrue(
+                        inside.contains(table.visualItemRect(table.item(index, 0))),
+                        f"with {count} copies row {index} is not shown whole",
+                    )
+                self.assertEqual(_cuts(screen, screen), [])
+
+
 class CodexStateTests(_WindowTestCase):
     """D-032: Codex's own state on the Recovery page."""
 
@@ -2644,6 +3031,131 @@ class TasksDialogTests(_WindowTestCase):
         self.assertFalse(isValid(previous_filter), "the old filter still occupies the dialog")
         self.assertTrue(dialog.load_items.isVisibleTo(dialog))
         self.assertEqual(dialog.items_filter.currentText(), load("ru").text("tasks.items.filter.all"))
+
+
+class TasksDialogLayoutTests(_WindowTestCase):
+    """CS-567: each list was as tall as its first row, so a row that wrapped -- a
+    failure, a sync offering two buttons -- was never whole on screen."""
+
+    maxDiff = None
+    SIZES = ((800, 580), (640, 580), (1100, 700), (640, 580))
+
+    def _open(self, language: str = "ru"):
+        window, _ = self.make(language)
+        # Whatever the window read on start has ended; the lists are this test's.
+        self.pump()
+        window.jobs().recent.clear()
+        window.show_tasks()
+        dialog = window._tasks_dialog
+        self.addCleanup(dialog.close)
+        dialog.show()
+        self.pump()
+        return window, dialog
+
+    def _ended(self, book, count: int) -> None:
+        """``count`` ended jobs. The newest is a clean one-line row -- the row the
+        list used to be sized by -- and the ones before it are failures and dry
+        runs, whose results and titles wrap onto more lines."""
+        kinds = ("project_files", "full_sync", "chat_list", "repair_scan", "sessions_scan", "codex_check")
+        failures = (
+            (Failure.CODEX_NOT_STOPPED, ("apply_chats", 250, 1769)),
+            (Failure.CONFIGURATION, None),
+            (Failure.STOPPED_SAFELY, ("stage_chats", 12, 400)),
+            (None, None),
+        )
+        for index in range(count - 1):
+            failure, progress = failures[index % len(failures)]
+            token = f"ended-{index}"
+            job = book.start(
+                token, page="projects" if index % 2 else "sync", kind=kinds[index % len(kinds)],
+                apply=lambda *_: None, model=object(), cancellable=True, dry_run=True,
+            )
+            job.progress = progress
+            book.finish(token, Outcome(failure=failure, message="because"))
+        book.start("ended-newest", page="sync", kind="sync_preview", apply=lambda *_: None,
+                   model=object(), cancellable=True)
+        book.finish("ended-newest", Outcome(value=None))
+
+    def _running(self, book) -> None:
+        """A sync in its commit phase (two buttons) and a read beside it."""
+        from codexsync.cancellation import CancellationToken
+        from codexsync.progress import ProgressEstimate
+
+        cancellation = CancellationToken()
+        job = book.start(
+            "transfer", page="sync", kind="full_sync", apply=lambda *_: None,
+            model=object(), cancellable=False, cancellation=cancellation,
+        )
+        job.started -= 3661
+        book.report("transfer", "apply_chats", 250, 1769)
+        job.progress_estimate = ProgressEstimate(0.536, 1024**2, 2836)
+        cancellation.begin_commit()
+        book.start("reading", page="sessions", kind="chat_list", apply=lambda *_: None, model=object(), cancellable=True)
+
+    def _settled(self, dialog) -> None:
+        """Let the row fit run out. One pass changes row heights, which change the
+        scroll bars, which change the column widths, which posts one more pass:
+        what is settled is a state that stops changing, not one condition."""
+        self.settled(lambda: (
+            dialog._resize_rows.isActive(),
+            (dialog.width(), dialog.height()),
+            tuple(
+                (
+                    table.height(), table.minimumHeight(), table.verticalScrollBar().maximum(),
+                    table.horizontalScrollBar().maximum(),
+                    tuple(table.rowHeight(row) for row in range(table.rowCount())),
+                    tuple(table.columnWidth(column) for column in range(table.columnCount())),
+                )
+                for table in (dialog.recent, dialog.running)
+            ),
+        ))
+
+    def _resized(self, dialog, size: tuple[int, int]) -> None:
+        dialog.resize(*size)
+        self._settled(dialog)
+
+    def test_every_row_is_read_whole_however_tall_or_many_in_any_language_and_size(self) -> None:
+        for language in available_languages():
+            window, dialog = self._open(language)
+            for filled in (False, True):
+                if filled:
+                    self._ended(window.jobs(), 9)
+                    self._running(window.jobs())
+                    dialog.render()
+                for size in self.SIZES:
+                    self._resized(dialog, size)
+                    with self.subTest(language=language, filled=filled, size=size):
+                        for name in ("recent", "running"):
+                            self.assertEqual(_cut_rows(getattr(dialog, name)), [], name)
+                        # The lists and what sits around them share one window.
+                        self.assertEqual(_cuts(dialog, dialog), [])
+                        if filled and size == (640, 580):
+                            recent = dialog.recent
+                            self.assertGreater(
+                                max(recent.rowHeight(row) for row in range(1, recent.rowCount())),
+                                recent.rowHeight(0),
+                                "a row must be taller than the first, or this proves nothing",
+                            )
+
+    def test_a_list_of_short_jobs_shows_them_together_not_one_row_at_a_time(self) -> None:
+        for language in available_languages():
+            window, dialog = self._open(language)
+            for index in range(6):
+                book = window.jobs()
+                book.start(f"short-{index}", page="home", kind="recount", apply=lambda *_: None,
+                           model=object(), cancellable=True)
+                book.finish(f"short-{index}", Outcome(value=None))
+            dialog.render()
+            self._resized(dialog, (800, 580))
+            with self.subTest(language=language):
+                table = dialog.recent
+                table.verticalScrollBar().setValue(0)
+                self.pump()
+                whole = [
+                    row for row in range(table.rowCount())
+                    if table.viewport().rect().contains(table.visualItemRect(table.item(row, 0)))
+                ]
+                self.assertGreaterEqual(len(whole), 2, f"only rows {whole} are whole in a list of {table.rowCount()}")
 
 
 @unittest.skipUnless(_HAS_QT, "PySide6 is an optional extra and is not installed")
