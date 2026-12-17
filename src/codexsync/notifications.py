@@ -38,9 +38,10 @@ _PRIVATE_STAGING_NOTICE = (
 _FALLBACK: dict[str, str] = {
     "notify.title": "CodexSync",
     "notify.handed_off": "Your work is in the cloud copy. You can continue on another machine once it has synced.",
-    "notify.loaded": "Work from {machine} is loaded. You can start Codex.",
-    "notify.loaded_partial": "Work from {machine} is loaded except {count} chat(s), which stay in the cloud copy: codexSync cannot place chats in Codex yet.",
-    "notify.loaded_held": "Work from {machine} is loaded except {count} chat(s) your working set keeps in the cloud copy.",
+    "notify.loaded": "Files from {machine} were transferred. Check chat visibility in Codex.",
+    "notify.loaded_attention": "Files from {machine} were transferred, but some chats or steps need attention. Open CodexSync for details.",
+    "notify.loaded_partial": "Some files from {machine} were transferred; {count} chat(s) remain in the cloud copy. Check chat visibility in Codex.",
+    "notify.loaded_held": "Some files from {machine} were transferred; {count} chat(s) were kept in the cloud copy by your working set. Check chat visibility in Codex.",
     "notify.not_delivered": "The handoff from {machine} has not fully arrived ({arrived} of {total} files). Nothing was loaded; do not start Codex here yet.",
     "notify.conflict": "The handoff stopped on a conflict; nothing was written. Open CodexSync to decide.",
     "notify.failed": "The handoff did not finish: {reason}. Open CodexSync for details.",

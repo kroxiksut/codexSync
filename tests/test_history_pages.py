@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 import shutil
 import unittest
+from unittest import mock
 import uuid
 
 from codexsync.semantic_transfer import (
@@ -101,6 +102,28 @@ class _Sandbox(unittest.TestCase):
 
 
 class PageCatalogTests(_Sandbox):
+    def test_doctor_warns_when_catalogue_points_to_the_older_page(self) -> None:
+        from codexsync.preflight import _check_session_visibility
+
+        self.write(self.local, BASE_REL, _base(5))
+        self.write(self.local, PAGE_REL, _page(3))
+        placements = ThreadPlacements(PlacementStatus.AVAILABLE, {CHAT: BASE_REL})
+        with mock.patch("codexsync.preflight.read_thread_placements", return_value=placements):
+            result = _check_session_visibility(self.local, scan_sessions(self.local))
+        self.assertEqual(result.status, "WARN")
+        self.assertIn("listed_at_another_path=1", result.details)
+        self.assertNotIn("rebuild", result.details.lower())
+
+    def test_doctor_does_not_confirm_a_thread_whose_path_is_unknown(self) -> None:
+        from codexsync.preflight import _check_session_visibility
+
+        self.write(self.local, BASE_REL, _base(5))
+        placements = ThreadPlacements(PlacementStatus.AVAILABLE, {CHAT: None})
+        with mock.patch("codexsync.preflight.read_thread_placements", return_value=placements):
+            result = _check_session_visibility(self.local, scan_sessions(self.local))
+        self.assertEqual(result.status, "WARN")
+        self.assertIn("unknown_path=1", result.details)
+
     def test_a_page_and_the_file_it_continues_are_two_branches_not_a_duplicate(self) -> None:
         self.write(self.local, BASE_REL, _base(5))
         self.write(self.local, PAGE_REL, _page(3))

@@ -1382,7 +1382,11 @@ def _print_handoff_result(result) -> None:
     """What a full sync did: `handoff sync`, and `sync` at `[sync] scope = "full"`."""
     if getattr(result, "codex_closed", False):
         print("Codex was open and quit when asked ([sync] close_codex).")
-    print(f"Handoff finished on {result.machine}.")
+    print(f"File transfer finished on {result.machine}.")
+    if getattr(result, "catalogue_checked", False):
+        print("  catalogue checked against file paths; visibility and latest chat pages are not verified")
+    else:
+        print("  chat visibility not checked: the catalogue was absent, unavailable, or not checked")
     print(f"  loaded from: {', '.join(result.taken) or 'nothing new'}")
     print(f"  files written: {result.sync_actions}, chats written: {result.session_actions}")
     files_held = getattr(result, "files_held_back", 0)
@@ -1449,19 +1453,18 @@ def _print_handoff_result(result) -> None:
         _print_project_files(result.project_files_behind, limit=20, indent="    ")
     if result.chats_codex_will_list:
         print(
-            f"  chats Codex lists after its next start: {result.chats_codex_will_list} "
-            "(it rebuilds its chat list from the files; that start takes longer -- leave Codex open "
-            "until the chats appear)"
+            f"  chat files not listed while a catalogue rebuild is pending: {result.chats_codex_will_list} "
+            "(whether they appear after the next start is not verified)"
         )
     if result.chats_codex_does_not_list:
         print(
             f"  chat files Codex does not list: {result.chats_codex_does_not_list} "
-            "(the files are in place; `sessions catalogue` asks Codex to rebuild its chat list)"
+            "(the files are in place; visibility is not established)"
         )
     if result.chats_codex_ignores:
         print(
-            f"  chat files Codex still does not list after rebuilding: {result.chats_codex_ignores} "
-            "(the files are in place; `sessions catalogue` lists them)"
+            f"  chat files still absent from the catalogue after an earlier rebuild request: {result.chats_codex_ignores} "
+            "(history completeness is not verified)"
         )
     for name in result.steps_not_done:
         print(f"  not done this time, the next sync tries again (the log says why): {name}")

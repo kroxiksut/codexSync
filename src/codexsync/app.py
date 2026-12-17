@@ -3708,6 +3708,13 @@ class HandoffResult:
     #: The other machine the chats were paired with, so a page can open
     #: Sessions for exactly this pair.
     source: str | None = None
+    #: A missing value means the catalogue check did not produce a result.
+    catalogue_status: RefreshStatus | None = None
+
+    @property
+    def catalogue_checked(self) -> bool:
+        """Whether the limited file-to-catalogue comparison could run."""
+        return self.catalogue_status not in (None, RefreshStatus.NO_CATALOGUE, RefreshStatus.UNAVAILABLE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -4071,6 +4078,7 @@ def run_handoff(
             return call()
         except ProjectsNotCarried as exc:
             LOG.warning("projects were not carried: %s", exc)
+            skipped.append(name)
         except Exception:
             LOG.exception("full sync: %s was not done; the next sync tries again", name)
             skipped.append(name)
@@ -4162,6 +4170,7 @@ def run_handoff(
     return HandoffResult(
         machine=machine,
         source=source,
+        catalogue_status=catalogue.plan.status if catalogue else None,
         projects_added=len(projects.plan.added) if projects else 0,
         project_changes=projects.written if projects else 0,
         projects_missing_folders=(
@@ -4491,7 +4500,12 @@ def watch_handoff(
             say("notify.failed", reason=type(exc).__name__)
             return False
         else:
-            if result.taken and result.chats_not_loaded:
+            if result.taken and (
+                result.chats_codex_does_not_list or result.chats_codex_will_list
+                or result.chats_codex_ignores or result.steps_not_done
+            ):
+                notify("notify.loaded_attention", machine=", ".join(result.taken))
+            elif result.taken and result.chats_not_loaded:
                 notify(
                     "notify.loaded_partial", machine=", ".join(result.taken), count=result.chats_not_loaded,
                 )

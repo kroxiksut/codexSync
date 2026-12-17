@@ -91,7 +91,7 @@ DETAIL_CODES = frozenset({
     "codex_sandbox.shared", "codex_sandbox.elsewhere", "codex_sandbox.setup_error", "codex_sandbox.unchecked",
     "session_catalog.counts", "session_catalog.unavailable",
     "session_visibility.no_catalogue", "session_visibility.unreadable", "session_visibility.hidden",
-    "session_visibility.all_listed",
+    "session_visibility.all_listed", "session_visibility.unknown_path",
     "session_format.unavailable", "session_format.sides", "session_format.differing",
     "sqlite_audit.clear", "sqlite_audit.unclear", "sqlite_audit.unavailable",
     "session_index.unreadable", "session_index.missing", "session_index.empty", "session_index.counts",
@@ -634,8 +634,8 @@ def _check_session_visibility(local_dir: Path, catalog: SessionCatalog, *, sqlit
     placements = read_thread_placements(local_dir, observation=sqlite_observation)
     if placements.status is PlacementStatus.ABSENT:
         return PreflightCheckResult(
-            "session_visibility", "PASS",
-            "No thread catalogue yet; Codex builds one from the chat files when it first starts",
+            "session_visibility", "WARN",
+            "No thread catalogue; chat visibility not checked",
             (_part("session_visibility.no_catalogue"),),
         )
     if placements.status is not PlacementStatus.AVAILABLE:
@@ -646,13 +646,22 @@ def _check_session_visibility(local_dir: Path, catalog: SessionCatalog, *, sqlit
             (_part("session_visibility.unreadable", codes=codes),),
         )
     chats, unlisted, elsewhere = visibility_counts(catalog, placements)
-    detail = f"chats={chats} not_listed={unlisted} listed_at_another_path={elsewhere}"
-    if unlisted or elsewhere:
+    latest = latest_page([item for item in catalog.descriptors if item.session_id and item.state in {
+        SessionState.ACTIVE, SessionState.ARCHIVED,
+    }])
+    unknown = sum(1 for session_id in latest if placements.knows(session_id)
+                  and placements.placement_of(session_id) is None)
+    detail = f"chats={chats} not_listed={unlisted} listed_at_another_path={elsewhere} unknown_path={unknown}"
+    if unlisted or elsewhere or unknown:
+        parts = []
+        if unlisted or elsewhere:
+            parts.append(_part("session_visibility.hidden", count=chats, unlisted=unlisted, elsewhere=elsewhere))
+        if unknown:
+            parts.append(_part("session_visibility.unknown_path", count=unknown))
         return PreflightCheckResult(
             "session_visibility", "WARN",
-            detail + "; Codex does not show these chats. `sessions catalogue` asks Codex to rebuild "
-            "its chat list from the files, which it does on its next start (leave it open until it finishes)",
-            (_part("session_visibility.hidden", count=chats, unlisted=unlisted, elsewhere=elsewhere),),
+            detail + "; catalogue entries or paths do not establish the latest chat history",
+            tuple(parts),
         )
     return PreflightCheckResult(
         "session_visibility", "PASS", detail, (_part("session_visibility.all_listed", count=chats),),

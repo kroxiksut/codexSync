@@ -428,13 +428,22 @@ class RunHandoffTests(_Workspace):
         with failing, self.assertLogs("codexsync", level="ERROR"):
             sent = run_handoff(desktop)
         self.assertTrue(sent.handed_off)
-        self.assertEqual(sent.steps_not_done, ("chat_names",))
+        self.assertEqual(sent.steps_not_done, ("projects", "chat_names"))
         self.assertEqual(sent.chat_names_set, 0)
         board = read_board(self.handoff_root)
         self.assertEqual(board.records["desktop"].handoff_id, sent.record.handoff_id, "the record is written")
         self.assertEqual(
             board.pending("laptop")[0].machine, "desktop", "the other machine learns of the handoff"
         )
+
+    def test_project_list_failure_is_reported_even_when_chat_files_were_transferred(self) -> None:
+        from codexsync.thread_catalogue import RefreshStatus
+
+        desktop, _ = self.machine("desktop")
+        with mock.patch("codexsync.app.sync_projects", side_effect=app_module.ProjectsNotCarried("unavailable")):
+            result = run_handoff(desktop)
+        self.assertIn("projects", result.steps_not_done)
+        self.assertIs(result.catalogue_status, RefreshStatus.NO_CATALOGUE)
 
     def test_a_full_preview_sees_files_and_chats_and_writes_nothing(self) -> None:
         # `sync --dry-run` at `[sync] scope = "full"` (D-028).
@@ -504,7 +513,8 @@ class RunHandoffTests(_Workspace):
         finally:
             for spy in patches:
                 spy.stop()
-        self.assertEqual(sent.steps_not_done, ())
+        # This fixture has no global state, so projects were not carried.
+        self.assertEqual(sent.steps_not_done, ("projects",))
         for name, spy in calls.items():
             self.assertEqual(spy.call_count, 1, name)
             if name == "refresh_thread_catalogue":
@@ -935,6 +945,15 @@ class WatchTests(_Workspace):
         calls, _ = self._watch([ProcessState.STOPPED])
         self.assertEqual(calls, ["handoff"])
 
+    def test_watcher_does_not_claim_chats_are_loaded_when_catalogue_misses_them(self) -> None:
+        result = HandoffResult(
+            "laptop", ("desktop",), 0, 1, False,
+            HandoffRecord("laptop", STATE_HANDED_OFF, "t"),
+            chats_codex_does_not_list=1,
+        )
+        _, notes = self._watch([ProcessState.STOPPED], outcome=result)
+        self.assertEqual(notes[-1][0], "notify.loaded_attention")
+
     def test_closing_codex_hands_off_and_says_so(self) -> None:
         calls, notes = self._watch([ProcessState.RUNNING, ProcessState.RUNNING, ProcessState.STOPPED])
         self.assertEqual(calls, ["handoff"])
@@ -1094,7 +1113,7 @@ class NotificationTests(unittest.TestCase):
                     self.assertNotIn("{", text)
 
     def test_russian_is_russian(self) -> None:
-        self.assertIn("Работа", message("notify.loaded", language="ru", machine="desktop"))
+        self.assertIn("Файлы", message("notify.loaded", language="ru", machine="desktop"))
         self.assertIn("desktop", message("notify.loaded", language="ru", machine="desktop"))
 
 

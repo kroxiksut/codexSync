@@ -229,13 +229,14 @@
     "other": "已读取 {count} 个对话文件；无法读取或有歧义：{invalid}；对话关联提示：{codes}。"
   },
   "check.detail.session_catalog.unavailable": "未读取对话文件：{error}",
-  "check.detail.session_visibility.no_catalogue": "Codex 尚无对话列表；首次启动时会根据对话文件建立。",
+  "check.detail.session_visibility.no_catalogue": "未找到 Codex 对话目录数据库，尚未检查对话是否可见。",
   "check.detail.session_visibility.unreadable": "无法读取 Codex 对话列表（{codes}）；未检查是否显示了全部对话。",
   "check.detail.session_visibility.hidden": {
-    "other": "在 {count} 个对话中，Codex 未列出 {unlisted} 个，另有 {elsewhere} 个指向其他文件，因此不会显示它们。可在“恢复”→“Codex 状态”中请求它在下次启动时重建对话列表。"
+    "other": "在 {count} 个对话中，{unlisted} 个没有目录记录，{elsewhere} 个的目录路径与最新页面不同。"
   },
+  "check.detail.session_visibility.unknown_path": {"other": "无法确定 {count} 个聊天的目录路径。"},
   "check.detail.session_visibility.all_listed": {
-    "other": "Codex 列出了此文件夹中的全部 {count} 个对话。"
+    "other": "{count} 个聊天的目录路径与最新文件一致；尚未验证在 Codex 中是否可见。"
   },
   "check.detail.session_format.unavailable": "未检查对话的记录格式：{error}",
   "check.detail.session_format.sides": "此处的记录格式：{local}；云端：{cloud}。",
@@ -452,7 +453,9 @@
   "overview.last_sync": "上次同步：{when}，{result}。",
   "overview.last_sync.none": "上次同步：尚未进行。",
   "overview.open_history": "历史",
-  "sync.done.apply": "同步完成。",
+  "sync.done.apply": "文件传输完成。",
+  "sync.note.visibility_unchecked": "未检查聊天是否可见：Codex 目录不存在、不可用或未检查。",
+  "sync.note.visibility_limited": "已将目录与文件路径比较；尚未验证聊天可见性和最新页面。",
   "sync.decisions.title": "同步在写入任何内容之前停止了：有些聊天在两台电脑上版本不同，保留哪个只能由你决定。",
   "sync.decisions.next": "在下方选择保留哪些版本，一次决定全部：未保留的版本会先被完整保存。或者打开“会话”逐个决定。",
   "sync.decisions.open": "打开「会话」",
@@ -505,7 +508,7 @@
     "other": "云端副本中有 {count} 个更新的设置文件未载入：同步方向为只发送。"
   },
   "sync.note.codex_will_list": {
-    "other": "Codex 下次启动后将显示 {count} 个聊天：它会根据文件重建聊天列表，因此那次启动会慢一些。"
+    "other": "目录重建尚未完成；其中未列出 {count} 个聊天文件。无法确认启动后是否会显示。"
   },
   "sync.note.decided_by_rule": {
     "other": "有 {count} 个聊天在两台机器上都改过，已按冲突策略决定；未保留的版本完整保存在冲突包中。"
@@ -533,10 +536,10 @@
   "sync.note.files.chats_there": "该项目的聊天在那里一直持续到 {when}。",
   "sync.note.files.MISSING_HERE": "项目 {project}：本机上没有它的文件夹。",
   "sync.note.codex_ignores": {
-    "other": "重建聊天列表后，Codex 仍未列出 {count} 个聊天文件。文件都在，没有丢失任何内容。"
+    "other": "先前请求重建后，目录仍未列出 {count} 个聊天文件；完整性尚未验证。"
   },
   "sync.note.codex_does_not_list": {
-    "other": "Codex 不显示带过来的 {count} 个聊天：它的聊天列表里没有对应的记录。当你可以让 Codex 保持打开几分钟时，可以在“恢复”页请它重建聊天列表。"
+    "other": "Codex 目录未列出 {count} 个聊天文件。"
   },
   "sync.note.new_chats_in_cloud": {
     "other": "有 {count} 个对本机而言是新的聊天留在了云端副本中：加载新对话已关闭（「设置」→「同步」→「来自另一台机器的新对话」）。"
@@ -1851,7 +1854,8 @@
   "statusbar.config_from": "配置：{path}（{source}）",
   "notify.title": "CodexSync",
   "notify.handed_off": "你的工作已保存到云端副本。云端同步完成后即可在另一台电脑上继续。",
-  "notify.loaded": "已载入来自 {machine} 的工作。现在可以启动 Codex。",
+  "notify.loaded": "已传输来自 {machine} 的文件。请在 Codex 中检查聊天是否可见。",
+  "notify.loaded_attention": "已传输来自 {machine} 的文件，但部分聊天或步骤需要关注。请打开 CodexSync 查看详情。",
   "notify.not_delivered": "来自 {machine} 的交接尚未完整到达（{arrived}/{total} 个文件）。未载入任何内容；请暂时不要在此启动 Codex。",
   "notify.conflict": "交接因冲突而停止，未写入任何内容。请打开 CodexSync 进行决定。",
   "notify.failed": "交接未完成：{reason}。详情请打开 CodexSync。",
@@ -1859,8 +1863,8 @@
   "notify.working_elsewhere": "{machine} 自 {since} 起一直在工作，尚未交接。请在那里关闭 Codex 并等待同步。",
   "notify.not_taken": "来自 {machine}（{since}）的工作尚未在此载入。请关闭 Codex，让 CodexSync 先载入。",
   "notify.private_staging_unconfigured": "尚未配置私有暂存目录。同步停止或失败后，目标文件旁可能留有临时文件。请设置 paths.private_staging_dirs 以启用清理。",
-  "notify.loaded_partial": "已载入来自 {machine} 的工作，但有 {count} 个聊天仍留在云端副本中：在另一台电脑上新开的聊天，只有在「设置 › 同步」中把「来自另一台机器的新对话」设为复制时才会放入 Codex。",
-  "notify.loaded_held": "已载入来自 {machine} 的工作，但有 {count} 个聊天按你的工作集留在云端副本中。",
+  "notify.loaded_partial": "已传输来自 {machine} 的部分文件；{count} 个聊天仍留在云端副本中。请在 Codex 中检查聊天是否可见。",
+  "notify.loaded_held": "已传输来自 {machine} 的部分文件；你的工作集将 {count} 个聊天保留在云端副本中。请在 Codex 中检查聊天是否可见。",
   "sync.history.origin.handoff": "交接监视器",
   "settings.field.handoff.enabled": "自动交接",
   "settings.field.handoff.delivery_wait_minutes": "等待另一台电脑的交接（分钟）",

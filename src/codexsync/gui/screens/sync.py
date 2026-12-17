@@ -489,7 +489,10 @@ class SyncScreen(Screen):
             self.result.setText(full_sync_result(self, run.value))
             self.links.show(run.value)
             attention = (
-                run.value.chats_codex_ignores
+                not getattr(run.value, "catalogue_checked", False)
+                or run.value.chats_codex_ignores or run.value.chats_codex_will_list
+                or run.value.chats_not_loaded or getattr(run.value, "chats_held_back", 0)
+                or getattr(run.value, "files_held_back", 0)
                 or getattr(run.value, "chats_codex_does_not_list", 0)
                 or run.value.project_files_behind or getattr(run.value, "steps_not_done", ())
             )
@@ -635,7 +638,9 @@ def full_sync_result(screen: Screen, result) -> str:
 
 def full_sync_notes(screen: Screen, result) -> list[str]:
     """What a full sync left for a person, one sentence each; `ResultLinks` leads there."""
-    notes = []
+    status = getattr(result, "catalogue_status", None)
+    checked = status is not None and getattr(status, "value", status) not in ("NO_CATALOGUE", "UNAVAILABLE")
+    notes = [screen.t("sync.note.visibility_limited" if checked else "sync.note.visibility_unchecked")]
     # Said every time: a choice nobody saw is still a choice (D-027).
     if getattr(result, "chats_decided_by_rule", 0):
         notes.append(screen.p("sync.note.decided_by_rule", result.chats_decided_by_rule))
@@ -680,7 +685,7 @@ def full_sync_notes(screen: Screen, result) -> list[str]:
         notes.append(screen.t("sync.note.codex_closed"))
     # A step after the settings and chats that failed; the handoff still happened.
     for name in getattr(result, "steps_not_done", ()):
-        notes.append(screen.t(f"sync.note.not_done.{name}"))
+        notes.append(screen.t("sync.note.visibility_unchecked") if name == "catalogue" else screen.t(f"sync.note.not_done.{name}"))
     # Chats travel, project folders do not (D-026).
     for item in result.project_files_behind:
         text = screen.t(

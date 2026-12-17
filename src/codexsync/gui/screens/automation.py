@@ -759,7 +759,9 @@ class AutomationScreen(ConfigFormScreen):
                 self.handoff_links.show(done)
                 text = " ".join(parts)
                 tone = "attention" if (
-                    done.chats_not_loaded or done.chats_codex_ignores
+                    not getattr(done, "catalogue_checked", False)
+                    or done.chats_not_loaded or done.chats_codex_ignores or done.chats_codex_will_list
+                    or getattr(done, "chats_held_back", 0) or getattr(done, "files_held_back", 0)
                     or getattr(done, "chats_codex_does_not_list", 0) or done.project_files_behind or getattr(done, "steps_not_done", ())
                 ) else "ok"
         self.handoff_status.setText(text)

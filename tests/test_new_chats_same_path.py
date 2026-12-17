@@ -315,9 +315,26 @@ class SamePathApplyTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             load_config(self.config_path)
 
-    def test_no_catalogue_is_not_a_warning(self) -> None:
+    def test_chat_files_without_a_catalogue_cannot_be_confirmed_visible(self) -> None:
+        # A transferred file alone does not establish that Codex lists it.
+        relative = "sessions/2026/09/27/rollout-s2.jsonl"
+        payload = self._mirror_branch(relative + ".xz", "s2")
+        path = self.local_dir / Path(*relative.split("/"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
         catalog = scan_sessions(self.local_dir, volatile=True)
-        self.assertEqual(_check_session_visibility(self.local_dir, catalog).status, "PASS")
+        self.assertTrue(catalog.descriptors)
+        result = _check_session_visibility(self.local_dir, catalog)
+        self.assertEqual(result.status, "WARN", result.details)
+        self.assertIn("not checked", result.details)
+
+    def test_empty_profile_without_a_catalogue_is_reported_as_unchecked(self) -> None:
+        # Even an empty profile has no catalogue against which to check visibility.
+        catalog = scan_sessions(self.local_dir, volatile=True)
+        self.assertFalse(catalog.descriptors)
+        result = _check_session_visibility(self.local_dir, catalog)
+        self.assertEqual(result.status, "WARN", result.details)
+        self.assertIn("not checked", result.details)
 
 
 if __name__ == "__main__":
