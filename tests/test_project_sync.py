@@ -216,6 +216,16 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(state["pinned-project-ids"], ["l1"])
         self.assertEqual(state["thread-project-assignments"]["t9"], {"projectKind": "local", "projectId": "l1"})
 
+    def test_partial_root_overlap_does_not_merge_different_projects(self) -> None:
+        remote = _project("remote", "Remote", "/shared/a")
+        remote["rootPaths"].append("/shared/b")
+        peer = publication_from_state(_state([remote], bindings={"t1": "remote"}), "desktop")
+        local = _state([_project("local", "Local", "/shared/a")])
+        plan, state = _merge(local, peer)
+        self.assertEqual(plan.items[0].kind, MergeKind.AMBIGUOUS)
+        self.assertEqual(set(state["local-projects"]), {"local"})
+        self.assertNotIn("t1", state["thread-project-assignments"])
+
     def test_peer_pins_and_order_win_for_shared_projects_and_local_ones_keep_theirs(self) -> None:
         local = _state(
             [_project("a", "A", "D:\\a"), _project("b", "B", "D:\\b"), _project("own", "Own", "D:\\own")],
@@ -509,6 +519,23 @@ class TwoMachineTests(_Workspace):
 
     def read_state(self, local: Path) -> dict:
         return json.loads((local / ".codex-global-state.json").read_text(encoding="utf-8"))
+
+    def test_places_does_not_report_partial_root_overlap_as_a_match(self) -> None:
+        from unittest import mock
+
+        desktop, desktop_codex = self.machine("desktop")
+        laptop, laptop_codex = self.machine("laptop")
+        first, second = self.root / "first", self.root / "second"
+        first.mkdir()
+        second.mkdir()
+        remote = _project("remote", "Remote", str(first))
+        remote["rootPaths"].append(str(second))
+        self.codex_state(desktop_codex, _state([remote]))
+        self.codex_state(laptop_codex, _state([_project("local", "Local", str(first))]))
+        run_handoff(desktop)
+        with mock.patch("codexsync.app._root_mapper", return_value=lambda peer, root: root):
+            report = project_places(laptop)
+        self.assertEqual(report.projects[0].status, PlaceStatus.AMBIGUOUS)
 
     def test_desktop_projects_reach_the_laptop_and_the_laptops_go_back(self) -> None:
         desktop, desktop_codex = self.machine("desktop")

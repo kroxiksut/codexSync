@@ -192,7 +192,21 @@ def build_chat_directory(
     assignments = state.get("thread-project-assignments", {})
     if not isinstance(assignments, dict):
         assignments = {}
+    return directory_from_catalog(
+        state_root, projects, assignments, schema_id, max_line_bytes=max_line_bytes,
+        volatile=volatile, catalog=catalog, with_titles=with_titles, rules=rules,
+        source_machine=source_machine, target_machine=target_machine, progress=progress,
+    )
 
+
+def directory_from_catalog(
+    state_root: Path, projects: dict[str, ProjectView], assignments: dict, schema_id: str, *,
+    max_line_bytes: int = DEFAULT_MAX_JSONL_LINE_BYTES, volatile: bool = False,
+    catalog: SessionCatalog | None = None, with_titles: bool = True,
+    rules: list[PathMappingRule] | None = None, source_machine: str | None = None,
+    target_machine: str | None = None, progress: ProgressCallback | None = None,
+) -> ChatDirectory:
+    """Read session metadata against an observed or published project list."""
     if catalog is None:
         catalog = scan_sessions(
             state_root, max_line_bytes=max_line_bytes, volatile=volatile, progress=progress,

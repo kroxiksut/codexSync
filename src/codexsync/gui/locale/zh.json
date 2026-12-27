@@ -3,6 +3,9 @@
   "transfer.action.OUT_OF_SCOPE": "不在工作集内",
   "transfer.action.HELD_BY_DIRECTION": "因同步方向而未写入",
   "sessions.scope.title": "工作集",
+  "sessions.scope.preview": "预览选择",
+  "sessions.scope.previewed": "仅预览。选择尚未保存。",
+  "sessions.scope.load_catalog": "从镜像加载项目",
   "sessions.scope.caption": "选择这台机器要带走的内容。只有写入 .codex 的范围会被收窄：云端镜像始终接收全部会话，因此备份永远不会是残缺的。",
   "sessions.scope.all": "全部（不设工作集）",
   "sessions.scope.count": {
@@ -235,6 +238,8 @@
     "other": "在 {count} 个对话中，{unlisted} 个没有目录记录，{elsewhere} 个的目录路径与最新页面不同。"
   },
   "check.detail.session_visibility.unknown_path": {"other": "无法确定 {count} 个聊天的目录路径。"},
+  "check.detail.session_visibility.unresolved": {"other": "{count} 个聊天文件无效或存在歧义，无法检查其可见性。"},
+  "check.detail.session_visibility.older_page": {"other": "目录为 {count} 个聊天指定了较早的页面。"},
   "check.detail.session_visibility.all_listed": {
     "other": "{count} 个聊天的目录路径与最新文件一致；尚未验证在 Codex 中是否可见。"
   },
@@ -350,6 +355,8 @@
   "dry_run.full.projects_to_add": {"other": "{count} 个项目待添加"},
   "dry_run.full.projects_not_carried": "不会从此状态同步项目",
   "dry_run.full.waiting": "等待云端送达：{machines}",
+  "dry_run.full.source_coverage": "{time} 本机分支与镜像比较：相同 {identical}，仅本机 {local_only}，本机较新 {local_ahead}，镜像较新 {mirror_ahead}，分歧 {diverged}，未知 {unknown}。未检查其他机器。",
+  "dry_run.full.source_unidentified": "部分本机历史文件无法识别。",
   "dry_run.full.volatile": "Codex 开着，所以这只是它仍在写入的状态的快照；「同步」会在 Codex 关闭时自行构建计划。",
   "dry_run.plan.actions": {
     "other": "将复制 {count} 个文件"
@@ -455,6 +462,7 @@
   "overview.open_history": "历史",
   "sync.done.apply": "文件传输完成。",
   "sync.note.visibility_unchecked": "未检查聊天是否可见：Codex 目录不存在、不可用或未检查。",
+  "sync.note.handoff_deferred": "来自 {machines} 的交接尚未确认。下次同步将重试。",
   "sync.note.visibility_limited": "已将目录与文件路径比较；尚未验证聊天可见性和最新页面。",
   "sync.decisions.title": "同步在写入任何内容之前停止了：有些聊天在两台电脑上版本不同，保留哪个只能由你决定。",
   "sync.decisions.next": "在下方选择保留哪些版本，一次决定全部：未保留的版本会先被完整保存。或者打开“会话”逐个决定。",
@@ -728,6 +736,9 @@
   "projects.action.show_chats": "查看它的对话",
   "projects.action.move": "移动它的文件夹…",
   "projects.action.open": "打开文件夹",
+  "projects.visibility.show_hidden": "显示在 codexSync 中隐藏的项目",
+  "projects.visibility.show": "在本机显示",
+  "projects.visibility.hide": "在本机的 codexSync 中隐藏",
   "projects.column.name": "项目",
   "projects.column.bound": "已固定",
   "projects.column.derived": "按路径",
@@ -817,6 +828,7 @@
   "projects.places.suggestion": "也许是 {path}",
   "projects.places.status.HERE": "已在本机",
   "projects.places.status.MISSING_HERE": "已在本机，没有文件夹",
+  "projects.places.status.UNAVAILABLE": "无法检查文件夹",
   "projects.places.status.COMING": "下一次同步时到来",
   "projects.places.status.UNPLACED": "将以无文件夹方式带来",
   "projects.places.status.SKIPPED": "不带到本机",
@@ -1856,6 +1868,7 @@
   "notify.handed_off": "你的工作已保存到云端副本。云端同步完成后即可在另一台电脑上继续。",
   "notify.loaded": "已传输来自 {machine} 的文件。请在 Codex 中检查聊天是否可见。",
   "notify.loaded_attention": "已传输来自 {machine} 的文件，但部分聊天或步骤需要关注。请打开 CodexSync 查看详情。",
+  "notify.handoff_deferred": "来自 {machine} 的交接尚未完全确认。请打开 CodexSync 查看详情并重试同步。",
   "notify.not_delivered": "来自 {machine} 的交接尚未完整到达（{arrived}/{total} 个文件）。未载入任何内容；请暂时不要在此启动 Codex。",
   "notify.conflict": "交接因冲突而停止，未写入任何内容。请打开 CodexSync 进行决定。",
   "notify.failed": "交接未完成：{reason}。详情请打开 CodexSync。",

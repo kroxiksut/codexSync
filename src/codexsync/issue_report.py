@@ -22,7 +22,7 @@ from .codex_closer import PROVEN_CLOSERS
 from .codex_compat import check_codex_compat, read_codex_version
 from .guardian_schema import validate_global_state_references
 from .jsonl_codec import zstd_works
-from .preflight import run_preflight, visibility_counts
+from .preflight import older_catalogue_pages, run_preflight, visibility_counts
 from .preflight_observations import (
     FormatObservation, GlobalStateObservation, GlobalStateStatus, observe_formats, observe_global_state,
 )
@@ -184,6 +184,7 @@ def _chat_list(local_dir: Path, catalog) -> dict:
     if placements.status is PlacementStatus.AVAILABLE and catalog is not None:
         chats, unlisted, elsewhere = visibility_counts(catalog, placements)
         result.update({"chats": chats, "not_listed": unlisted, "listed_at_another_path": elsewhere,
+                       "listed_at_older_page": older_catalogue_pages(catalog, placements),
                        "catalogue_rows": len(placements.by_session)})
     return result
 

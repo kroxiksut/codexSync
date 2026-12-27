@@ -489,7 +489,7 @@ class SyncScreen(Screen):
             self.result.setText(full_sync_result(self, run.value))
             self.links.show(run.value)
             attention = (
-                not getattr(run.value, "catalogue_checked", False)
+                getattr(run.value, "needs_attention", True) or not getattr(run.value, "catalogue_checked", False)
                 or run.value.chats_codex_ignores or run.value.chats_codex_will_list
                 or run.value.chats_not_loaded or getattr(run.value, "chats_held_back", 0)
                 or getattr(run.value, "files_held_back", 0)
@@ -641,6 +641,8 @@ def full_sync_notes(screen: Screen, result) -> list[str]:
     status = getattr(result, "catalogue_status", None)
     checked = status is not None and getattr(status, "value", status) not in ("NO_CATALOGUE", "UNAVAILABLE")
     notes = [screen.t("sync.note.visibility_limited" if checked else "sync.note.visibility_unchecked")]
+    if getattr(result, "deferred", ()):
+        notes.append(screen.t("sync.note.handoff_deferred", machines=screen.join(result.deferred)))
     # Said every time: a choice nobody saw is still a choice (D-027).
     if getattr(result, "chats_decided_by_rule", 0):
         notes.append(screen.p("sync.note.decided_by_rule", result.chats_decided_by_rule))
@@ -814,6 +816,15 @@ def full_preview_text(screen: Screen, summary) -> str:
         else screen.p("dry_run.full.projects_to_add", summary.projects_to_add),
         screen.t("dry_run.full.waiting", machines=", ".join(summary.waiting_for)) if summary.waiting_for else "",
     ]
+    coverage = getattr(summary, "source_coverage", None)
+    if coverage is not None:
+        parts.append(screen.t(
+            "dry_run.full.source_coverage", time=coverage.observed_at_utc, identical=coverage.identical,
+            local_only=coverage.local_only, local_ahead=coverage.local_ahead, mirror_ahead=coverage.mirror_ahead,
+            diverged=coverage.diverged, unknown=coverage.unknown,
+        ))
+        if coverage.local_unidentified:
+            parts.append(screen.t("dry_run.full.source_unidentified"))
     text = f"{screen.t('dry_run.full.done')} {screen.join(parts)}"
     if summary.volatile:
         text += " " + screen.t("dry_run.full.volatile")

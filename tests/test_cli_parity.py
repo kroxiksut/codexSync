@@ -311,5 +311,18 @@ class SummaryTests(_Console):
         self.assertEqual((code, order), (0, ["recount", "read"]))
 
 
+class WorkingCatalogConsoleTests(_Console):
+    def test_working_catalog_lists_the_selected_pair_without_writing(self) -> None:
+        from codexsync.chat_directory import ChatDirectory, ProjectView
+
+        directory = ChatDirectory({"p": ProjectView("p", "Project", ("/work",))}, (), "electron-v2")
+        with mock.patch("codexsync.cli.build_working_directory", create=True, return_value=directory) as build:
+            code, output = self.run_cli("sessions", "working-catalog", "--source-machine", "desktop",
+                                        "--target-machine", "laptop", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output)["projects"][0]["project_id"], "p")
+        self.assertEqual(build.call_args.kwargs, {"source_machine": "desktop", "target_machine": "laptop"})
+
+
 if __name__ == "__main__":
     unittest.main()

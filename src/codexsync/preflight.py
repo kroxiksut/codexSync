@@ -91,7 +91,8 @@ DETAIL_CODES = frozenset({
     "codex_sandbox.shared", "codex_sandbox.elsewhere", "codex_sandbox.setup_error", "codex_sandbox.unchecked",
     "session_catalog.counts", "session_catalog.unavailable",
     "session_visibility.no_catalogue", "session_visibility.unreadable", "session_visibility.hidden",
-    "session_visibility.all_listed", "session_visibility.unknown_path",
+    "session_visibility.all_listed", "session_visibility.unknown_path", "session_visibility.unresolved",
+    "session_visibility.older_page",
     "session_format.unavailable", "session_format.sides", "session_format.differing",
     "sqlite_audit.clear", "sqlite_audit.unclear", "sqlite_audit.unavailable",
     "session_index.unreadable", "session_index.missing", "session_index.empty", "session_index.counts",
@@ -651,13 +652,20 @@ def _check_session_visibility(local_dir: Path, catalog: SessionCatalog, *, sqlit
     }])
     unknown = sum(1 for session_id in latest if placements.knows(session_id)
                   and placements.placement_of(session_id) is None)
-    detail = f"chats={chats} not_listed={unlisted} listed_at_another_path={elsewhere} unknown_path={unknown}"
-    if unlisted or elsewhere or unknown:
+    unresolved = sum(item.state in {SessionState.INVALID, SessionState.AMBIGUOUS} for item in catalog.descriptors)
+    older = older_catalogue_pages(catalog, placements)
+    detail = (f"chats={chats} not_listed={unlisted} listed_at_another_path={elsewhere} "
+              f"listed_at_older_page={older} unknown_path={unknown} unresolved_files={unresolved}")
+    if unlisted or elsewhere or unknown or unresolved:
         parts = []
         if unlisted or elsewhere:
             parts.append(_part("session_visibility.hidden", count=chats, unlisted=unlisted, elsewhere=elsewhere))
         if unknown:
             parts.append(_part("session_visibility.unknown_path", count=unknown))
+        if older:
+            parts.append(_part("session_visibility.older_page", count=older))
+        if unresolved:
+            parts.append(_part("session_visibility.unresolved", count=unresolved))
         return PreflightCheckResult(
             "session_visibility", "WARN",
             detail + "; catalogue entries or paths do not establish the latest chat history",
@@ -692,6 +700,21 @@ def visibility_counts(catalog: SessionCatalog, placements) -> tuple[int, int, in
         != logical_relative_path(item.relative_path)
     )
     return len(chats), unlisted, elsewhere
+
+
+def older_catalogue_pages(catalog: SessionCatalog, placements) -> int:
+    """Count paths that name a known earlier part of a paginated chat."""
+    files = [item for item in catalog.descriptors if item.session_id
+             and item.state in {SessionState.ACTIVE, SessionState.ARCHIVED}]
+    latest = latest_page(files)
+    older = set()
+    for item in files:
+        if item.page_start >= latest[item.session_id].page_start:
+            continue
+        path = placements.placement_of(item.session_id)
+        if path is not None and logical_relative_path(path) == logical_relative_path(item.relative_path):
+            older.add(item.session_id)
+    return len(older)
 
 
 def _check_codex_startup(

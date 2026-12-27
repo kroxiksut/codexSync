@@ -40,6 +40,7 @@ _FALLBACK: dict[str, str] = {
     "notify.handed_off": "Your work is in the cloud copy. You can continue on another machine once it has synced.",
     "notify.loaded": "Files from {machine} were transferred. Check chat visibility in Codex.",
     "notify.loaded_attention": "Files from {machine} were transferred, but some chats or steps need attention. Open CodexSync for details.",
+    "notify.handoff_deferred": "Handoffs from {machine} were not fully acknowledged. Open CodexSync for details and retry the sync.",
     "notify.loaded_partial": "Some files from {machine} were transferred; {count} chat(s) remain in the cloud copy. Check chat visibility in Codex.",
     "notify.loaded_held": "Some files from {machine} were transferred; {count} chat(s) were kept in the cloud copy by your working set. Check chat visibility in Codex.",
     "notify.not_delivered": "The handoff from {machine} has not fully arrived ({arrived} of {total} files). Nothing was loaded; do not start Codex here yet.",

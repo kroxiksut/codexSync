@@ -148,6 +148,16 @@ class FakeController(Controller):
     def _answer(self, name: str, default: Outcome) -> Outcome:
         return self.outcomes.get(name, default)
 
+    def project_visibility(self) -> Outcome:
+        return self._answer("project_visibility", Outcome(value=frozenset()))
+
+    def working_directory(self, *, source_machine, target_machine, progress=None) -> Outcome:
+        return self._answer("working_directory", Outcome(value=_directory()))
+
+    def set_project_visibility(self, project_id: str, *, hidden: bool) -> Outcome:
+        self.calls.append(("set_project_visibility", project_id, hidden))
+        return self._answer("set_project_visibility", Outcome(value=frozenset({project_id}) if hidden else frozenset()))
+
     def state(self) -> Outcome:
         return self._answer("state", Outcome(value=_view(stopped=True)))
 
@@ -200,6 +210,14 @@ class FakeController(Controller):
         return self._answer("save_working_set", Outcome(value=SessionScope(
             projects=tuple(projects), chats=tuple(chats),
             session_hashes=("h1", "h2"), chat_count=12, total_bytes=3 * 1024 * 1024,
+        )))
+
+    def preview_working_set(self, *, projects, chats, source_machine, target_machine, progress=None) -> Outcome:
+        from codexsync.session_scope import SessionScope
+
+        self.calls.append(("preview_working_set", tuple(projects), tuple(chats), source_machine, target_machine))
+        return self._answer("preview_working_set", Outcome(value=SessionScope(
+            projects=tuple(projects), chats=tuple(chats), chat_count=12, total_bytes=4096,
         )))
 
     def working_set(self, *, source_machine, target_machine) -> Outcome:
@@ -710,7 +728,8 @@ class _WindowTestCase(unittest.TestCase):
                 return
             last = now
 
-    def make(self, language: str = "en", controller: Controller | None = None, *, confirm: bool = True):
+    def make(self, language: str = "en", controller: Controller | None = None, *, confirm: bool = True,
+             cleanup: bool = True):
         from codexsync.gui.window import MainWindow
 
         controller = controller or FakeController()
@@ -723,7 +742,8 @@ class _WindowTestCase(unittest.TestCase):
             return confirm
 
         window.confirm = confirm_fn
-        self.addCleanup(window.deleteLater)
+        if cleanup:
+            self.addCleanup(window.deleteLater)
         return window, controller
 
 
@@ -791,6 +811,8 @@ class WindowTests(_WindowTestCase):
         """A blank banner for the one event a user needed explained is a bug."""
         from codexsync.gui import theme
         from codexsync.gui.window import PAGES
+        from PySide6.QtCore import QCoreApplication, QEvent
+        import gc
 
         for language in available_languages():
             for palette in (theme.LIGHT, theme.DARK):
@@ -799,12 +821,20 @@ class WindowTests(_WindowTestCase):
                     refusal = Outcome(failure=failure, message="because")
                     for name in ("state", "preview_sync", "chats", "scan_sessions", "scan_repair", "guardian_inventory", "backups", "journals", "open_config", "automation"):
                         controller.outcomes[name] = refusal
-                    window, _ = self.make(language, controller)
-                    window.palette = lambda palette=palette: palette  # type: ignore[method-assign]
-                    for page in PAGES:
-                        with self.subTest(language=language, dark=palette.dark, failure=failure.value, page=page):
-                            window.go_to(page)
-                            window.screen(page).render()
+                    window, _ = self.make(language, controller, cleanup=False)
+                    try:
+                        window.palette = lambda palette=palette: palette  # type: ignore[method-assign]
+                        for page in PAGES:
+                            with self.subTest(language=language, dark=palette.dark, failure=failure.value, page=page):
+                                window.go_to(page)
+                                window.screen(page).render()
+                    finally:
+                        # Each window owns every screen. Release it before the
+                        # next combination so this matrix has bounded memory.
+                        window.deleteLater()
+                        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+                        del window
+                        gc.collect()
 
 
 class PlacementTests(_WindowTestCase):
@@ -1877,6 +1907,21 @@ class SessionsTests(_WindowTestCase):
 
 
 class ProjectsTests(_WindowTestCase):
+    def test_hiding_a_project_only_filters_the_local_list_and_can_be_reversed(self) -> None:
+        window, controller = self.make()
+        screen = window.screen("projects")
+        screen.refresh()
+        self.assertEqual(screen.projects.rowCount(), 3)
+        screen.change_project_visibility("p1", hidden=True)
+        self.assertIn(("set_project_visibility", "p1", True), controller.calls)
+        self.assertEqual(screen.projects.rowCount(), 2)
+        screen.show_hidden_projects.setChecked(True)
+        self.assertEqual(screen.projects.rowCount(), 3)
+        screen.change_project_visibility("p1", hidden=False)
+        screen.show_hidden_projects.setChecked(False)
+        self.assertEqual(screen.projects.rowCount(), 3)
+        self.assertEqual(len(screen.model.directory.value.projects), 2)
+
     def test_an_ambiguous_plan_cannot_be_applied(self) -> None:
         controller = FakeController()
         controller.outcomes["scan_repair"] = Outcome(value=RepairScan(_repair_plan(ambiguous=True), Path("C:/p/r.json")))
@@ -3241,6 +3286,28 @@ class ProjectSelectionTests(_WindowTestCase):
 
 
 class WorkingSetTests(_WindowTestCase):
+    def test_preview_counts_without_saving_the_working_set(self) -> None:
+        window, screen, controller = self._screen()
+        self._check(screen, self._tree_names(screen)[0])
+        screen.preview_working_set()
+        self.assertTrue(any(call[0] == "preview_working_set" for call in controller.calls))
+        self.assertFalse(any(call[0] == "save_working_set" for call in controller.calls))
+        self.assertIn(window.catalog.plural("sessions.scope.count", 12), screen.scope_summary.text())
+        self.assertNotIn(window.catalog.text("sessions.scope.saved", source=screen.model.source,
+                                             target=screen.model.target), screen.scope_summary.text())
+
+    def test_working_catalog_can_show_a_project_missing_from_local_directory(self) -> None:
+        controller = FakeController()
+        controller.outcomes["working_directory"] = Outcome(value=ChatDirectory(
+            {"remote": ProjectView("remote", "Remote", ("/work",))}, (), "electron-v2",
+        ))
+        window, _ = self.make(controller=controller)
+        screen = window.screen("sessions")
+        screen.source.setEditText("desktop")
+        screen.target.setEditText("laptop")
+        screen.load_scope_catalog()
+        self.assertEqual(screen.scope_tree.topLevelItem(0).text(0), "Remote")
+
     """Carrying one project: what the screen offers and what it says."""
 
     def _screen(self):

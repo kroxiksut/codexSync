@@ -75,6 +75,9 @@ class ProjectsModel(Model):
         self.move_target = ""
         #: The project row chosen in the list, kept across rebuilds.
         self.selected = ""
+        self.hidden_projects: frozenset[str] = frozenset()
+        self.show_hidden_projects = False
+        self.visibility_result: Outcome | None = None
         self.move_scan: Outcome | None = None
         self.move_busy = False
         self.move_kind = ""
@@ -101,6 +104,8 @@ class ProjectsModel(Model):
 
     def reset_plans(self) -> None:
         self.directory = None
+        self.hidden_projects = frozenset()
+        self.visibility_result = None
         self.scan = None
         self.action_result = None
         self.move_scan = None
@@ -133,6 +138,12 @@ class ProjectsScreen(Screen):
         self.lost_button.setVisible(False)
         self.banner.actions.addWidget(self.lost_button)
         inner.addWidget(label(self.t("projects.list.caption"), "muted", wrap=True))
+        self.show_hidden_projects = QCheckBox(self.t("projects.visibility.show_hidden"))
+        self.show_hidden_projects.setChecked(m.show_hidden_projects)
+        self.show_hidden_projects.toggled.connect(self._toggle_hidden_projects)
+        inner.addWidget(self.show_hidden_projects)
+        self.visibility_status = label("", wrap=True)
+        inner.addWidget(self.visibility_status)
         self.projects = table([
             self.t("projects.column.name"),
             self.t("projects.column.bound"),
@@ -339,7 +350,8 @@ class ProjectsScreen(Screen):
         self._render_actions()
 
     def _project_menu(self, point) -> None:  # pragma: no cover - opens a native menu
-        if self.selected_project() is None:
+        project = self.selected_project()
+        if project is None:
             return
         menu = QMenu(self)
         for text, handler in (
@@ -348,7 +360,22 @@ class ProjectsScreen(Screen):
             (self.t("projects.action.open"), self.open_folder),
         ):
             menu.addAction(text, handler)
+        hidden = project in self.model.hidden_projects
+        menu.addAction(self.t("projects.visibility.show" if hidden else "projects.visibility.hide"),
+                       lambda: self.change_project_visibility(project, hidden=not hidden))
         menu.exec(self.projects.viewport().mapToGlobal(point))
+
+    def _toggle_hidden_projects(self, checked: bool) -> None:
+        self.model.show_hidden_projects = checked
+        self.render()
+
+    def change_project_visibility(self, project: str, *, hidden: bool) -> None:
+        def apply(model: ProjectsModel, outcome: Outcome) -> None:
+            model.visibility_result = outcome
+            if outcome.ok:
+                model.hidden_projects = outcome.value
+
+        self.run(lambda: self.host.controller.set_project_visibility(project, hidden=hidden), apply)
 
     def show_chats(self) -> None:
         """Open the chats screen already filtered to this project.
@@ -560,12 +587,22 @@ class ProjectsScreen(Screen):
         item = self._chosen_place()
         if item is None:
             return
+        if len(item.there) > 1:
+            pairs = []
+            for there in item.there:
+                folder = QFileDialog.getExistingDirectory(self, f"{item.name} — {there}", "")
+                if not folder:
+                    return
+                pairs.append((there, folder))
+            self.answer_place(root_pairs=tuple(pairs))
+            return
         start = (item.suggestions or item.here or ("",))[0]
         folder = QFileDialog.getExistingDirectory(self, self.t("projects.places.dialog", name=item.name), start)
         if folder:
             self.answer_place(path=folder)
 
-    def answer_place(self, *, path: str | None = None, skip: bool = False, forget: bool = False) -> None:
+    def answer_place(self, *, path: str | None = None, skip: bool = False, forget: bool = False,
+                     root_pairs: tuple[tuple[str, str], ...] | None = None) -> None:
         item = self._chosen_place()
         if item is None or self.model.places_busy:
             return
@@ -576,6 +613,7 @@ class ProjectsScreen(Screen):
         def call() -> Outcome:
             answered = self.host.controller.place_project(
                 item.project_id, path=path, skip=skip, forget=forget, whole_folder=whole,
+                **({"root_pairs": root_pairs} if root_pairs is not None else {}),
             )
             if not answered.ok:
                 return answered
@@ -730,6 +768,12 @@ class ProjectsScreen(Screen):
     def refresh(self) -> None:
         if self.model.busy or self.shared_busy("chat_list"):
             return
+        def apply_visibility(model: ProjectsModel, outcome: Outcome) -> None:
+            model.visibility_result = outcome
+            if outcome.ok:
+                model.hidden_projects = outcome.value
+
+        self.read(lambda: self.host.controller.project_visibility(), apply_visibility)
         self.model.busy = True
         self.render()
 
@@ -978,11 +1022,20 @@ class ProjectsScreen(Screen):
     def render(self) -> None:
         model = self.model
         palette = self.palette_
+        visibility = model.visibility_result
+        self.visibility_status.setText(self.failure_text(visibility) if visibility is not None and not visibility.ok else "")
+        self.visibility_status.setVisible(visibility is not None and not visibility.ok)
         listing = model.busy or self.shared_busy("chat_list")
         self.refresh_button.setEnabled(not listing)
         self.scan_button.setEnabled(not (model.scan_busy or model.action_busy))
 
         outcome = model.directory
+        if outcome is not None and outcome.ok and model.visibility_result is None:
+            # A chat scan may have arrived from another screen. Load the small
+            # machine-local preference before drawing that shared result.
+            model.visibility_result = self.host.controller.project_visibility()
+            if model.visibility_result.ok:
+                model.hidden_projects = model.visibility_result.value
         self.lost_button.setVisible(False)
         if listing:
             self.banner.show_message("neutral", self.t("projects.loading"), self.progress_text("chat_list"), palette)
@@ -1006,6 +1059,8 @@ class ProjectsScreen(Screen):
                 bucket[chat.association.value] = bucket.get(chat.association.value, 0) + 1
             rows = []
             for view in sorted(directory.projects.values(), key=lambda v: (v.name or v.project_id).casefold()):
+                if view.project_id in model.hidden_projects and not model.show_hidden_projects:
+                    continue
                 bucket = stats.get(view.project_id, {})
                 mapped = bucket.get("DERIVED_VIA_MAPPING", 0)
                 rows.append([

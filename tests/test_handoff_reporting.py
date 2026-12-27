@@ -1,5 +1,6 @@
 """A transferred file is not proof that Codex shows its complete chat."""
 import io
+from dataclasses import replace
 import unittest
 from contextlib import redirect_stdout
 
@@ -25,6 +26,15 @@ class Screen:
 
 
 class HandoffReportingTests(unittest.TestCase):
+    def test_deferred_generation_is_reported_as_unconfirmed(self):
+        result = replace(self.result(RefreshStatus.NOT_NEEDED), deferred=("desktop",))
+        self.assertTrue(result.needs_attention)
+        with redirect_stdout(io.StringIO()) as output:
+            _print_handoff_result(result)
+        self.assertIn("not acknowledged", output.getvalue())
+        if full_sync_result is not None:
+            self.assertIn("sync.note.handoff_deferred", full_sync_result(Screen(), result))
+
     def result(self, status):
         return HandoffResult("laptop", ("desktop",), 0, 1, False,
                              HandoffRecord("laptop", STATE_HANDED_OFF, "t"),

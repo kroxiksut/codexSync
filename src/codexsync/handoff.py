@@ -38,6 +38,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import stat
 import time
 import uuid
 from typing import Any, Callable, Iterable, Sequence
@@ -394,6 +395,7 @@ class Fingerprinter:
 
     def files(
         self, cfg: AppConfig, *, strict: bool = False, wanted: Iterable[str] | None = None,
+        fresh: bool = False,
     ) -> dict[str, FileMark]:
         """``strict`` is for this machine's own handoff: a file that cannot be
         read is retried briefly and then raises ``HandoffError`` -- skipping it
@@ -405,6 +407,7 @@ class Fingerprinter:
         that machine's roots and filters may differ from these, and a file it
         named that this config filters out would never count as arrived.
         ``wanted`` (path keys) limits the hashing to what is being checked.
+        ``fresh`` bypasses the timestamp cache before accepting a delivery.
         """
         cloud = cfg.paths.cloud_root_dir
         if strict:
@@ -413,7 +416,17 @@ class Fingerprinter:
         else:
             roots = _top_level_names(cloud)
             path_filter = PathFilter(list(_STAGING_GLOBS))
-        index = scan_tree(cloud, roots, path_filter) if roots else {}
+        def scan():
+            try:
+                if strict and not stat.S_ISDIR(cloud.stat().st_mode):
+                    raise NotADirectoryError(f"cloud root is not a directory: {cloud}")
+                return scan_tree(cloud, roots, path_filter) if roots else {}
+            except OSError as exc:
+                if strict:
+                    raise HandoffError(f"could not scan the handoff: {exc}") from exc
+                raise
+
+        index = scan()
         wanted_keys = set(wanted) if wanted is not None else None
         marks: dict[str, FileMark] = {}
         for relative, meta in index.items():
@@ -423,7 +436,7 @@ class Fingerprinter:
             if wanted_keys is not None and key not in wanted_keys:
                 continue
             cached = self._cache.get(relative)
-            if cached is not None and cached[0] == meta.size and cached[1] == meta.mtime_ns:
+            if not strict and not fresh and cached is not None and cached[0] == meta.size and cached[1] == meta.mtime_ns:
                 digest = cached[2]
             else:
                 try:
@@ -434,8 +447,21 @@ class Fingerprinter:
                     # Being written by the cloud client right now: absent for
                     # this look, which is the conservative reading.
                     continue
-                self._cache[relative] = (meta.size, meta.mtime_ns, digest)
+                if not strict:
+                    self._cache[relative] = (meta.size, meta.mtime_ns, digest)
             marks[key] = FileMark(meta.size, digest)
+        # A handoff must describe one stable inventory. A file added, removed,
+        # replaced or changed during hashing requires another full attempt.
+        if strict and scan() != index:
+            raise HandoffError("the cloud copy changed while hashing the handoff; retry sync")
+        if fresh:
+            def relevant(entries):
+                return {name: meta for name, meta in entries.items()
+                        if wanted_keys is None or path_key(name) in wanted_keys}
+
+            if relevant(scan()) != relevant(index):
+                # The caller can poll again. No file in this look establishes delivery.
+                return {}
         return marks
 
     def _hash(self, path: Path, strict: bool) -> str:

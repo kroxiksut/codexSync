@@ -248,6 +248,87 @@ class HandoffRecordTests(_Workspace):
 
 
 class DeliveryTests(_Workspace):
+    def test_fresh_delivery_does_not_confirm_a_file_changed_while_hashing(self) -> None:
+        from codexsync import handoff as handoff_module
+
+        config, _ = self.machine("laptop")
+        cfg = load_config(config)
+        self.write(self.cloud / "skills" / "a.md", "one")
+        prints = Fingerprinter()
+        record = HandoffRecord("a", STATE_HANDED_OFF, "t", "a1", files=prints.files(cfg))
+        real = handoff_module._sha256
+
+        def change_after_read(path):
+            digest = real(path)
+            path.write_text("longer", encoding="utf-8")
+            return digest
+
+        with mock.patch.object(handoff_module, "_sha256", change_after_read):
+            self.assertFalse(delivery(record, prints.files(cfg, fresh=True)).delivered)
+
+    def test_missing_cloud_root_cannot_be_announced_as_an_empty_handoff(self) -> None:
+        from codexsync.handoff import HandoffError
+
+        config, _ = self.machine("laptop")
+        self.cloud.rmdir()
+        with self.assertRaises(HandoffError):
+            Fingerprinter().files(load_config(config), strict=True)
+
+    def test_delivery_is_rechecked_when_cached_file_changes_without_a_timestamp_change(self) -> None:
+        from codexsync.app import _wait_for_delivery, HandoffNotDelivered
+        from codexsync.handoff import path_key
+
+        config, _ = self.machine("laptop")
+        cfg = load_config(config)
+        path = self.write(self.cloud / "skills" / "a.md", "one")
+        second = self.write(self.cloud / "skills" / "b.md", "two")
+        prints = Fingerprinter()
+        marks = prints.files(cfg)
+        a = HandoffRecord("a", STATE_HANDED_OFF, "t", "a1", files={path_key("skills/a.md"): marks[path_key("skills/a.md")]})
+        b = HandoffRecord("b", STATE_HANDED_OFF, "t", "b1", files={path_key("skills/b.md"): marks[path_key("skills/b.md")]})
+        second.unlink()
+        stamp = path.stat()
+        clock = _Clock()
+
+        def arrive(seconds):
+            clock.sleep(seconds)
+            path.write_text("bad", encoding="utf-8")
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.write(second, "two")
+
+        with self.assertRaises(HandoffNotDelivered):
+            _wait_for_delivery(cfg, [a, b], prints, wait_seconds=1, poll_seconds=1,
+                               monotonic=clock.monotonic, sleep=arrive, on_wait=None)
+
+    def test_own_handoff_refuses_a_file_added_while_hashing(self) -> None:
+        from codexsync import handoff as handoff_module
+        from codexsync.handoff import HandoffError
+
+        config, _ = self.machine("laptop")
+        cfg = load_config(config)
+        self.write(self.cloud / "skills" / "a.md", "one")
+        real = handoff_module._sha256
+
+        def late_file(path):
+            digest = real(path)
+            self.write(self.cloud / "skills" / "b.md", "late")
+            return digest
+
+        with mock.patch.object(handoff_module, "_sha256", late_file):
+            with self.assertRaises(HandoffError):
+                Fingerprinter().files(cfg, strict=True)
+
+    def test_own_handoff_rehashes_even_if_size_and_time_are_restored(self) -> None:
+        config, _ = self.machine("laptop")
+        cfg = load_config(config)
+        path = self.write(self.cloud / "skills" / "a.md", "one")
+        stamp = path.stat()
+        fingerprints = Fingerprinter()
+        before = fingerprints.files(cfg, strict=True)
+        path.write_text("two", encoding="utf-8")
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertNotEqual(before, fingerprints.files(cfg, strict=True))
+
     def test_every_file_must_match_and_extra_files_do_not_matter(self) -> None:
         config, _ = self.machine("laptop")
         cfg = load_config(config)
@@ -305,6 +386,71 @@ class DeliveryTests(_Workspace):
 
 
 class RunHandoffTests(_Workspace):
+    def test_three_machine_round_trip_retries_a_partial_step_without_losing_work(self) -> None:
+        machines = {name: self.machine(name) for name in ("a", "b", "c")}
+        for _, root in machines.values():
+            self.write(root / ".codex-global-state.json", '{"local-projects":{}}')
+        for name in ("a", "b", "c"):
+            config, root = machines[name]
+            if name != "a":
+                previous = "a" if name == "b" else "b"
+                if name == "c":
+                    with mock.patch("codexsync.app.sync_projects", side_effect=app_module.ProjectsNotCarried("locked")):
+                        partial = run_handoff(config)
+                    self.assertIn(previous, partial.deferred)
+                run_handoff(config)
+            self.write(root / "skills" / f"{name}.md", name)
+            run_handoff(config)
+        config, root = machines["a"]
+        run_handoff(config)
+        for name in machines:
+            self.assertEqual((root / "skills" / f"{name}.md").read_text(encoding="utf-8"), name)
+        again = run_handoff(config)
+        self.assertEqual(again.sync_actions, 0)
+        self.assertEqual(again.session_actions, 0)
+
+    def test_new_source_chat_after_planning_stops_before_settings_are_written(self) -> None:
+        desktop, codex = self.machine("desktop")
+        self.write(codex / "skills" / "tool.md", "one")
+        real = app_module._full_sync_chat_plan
+
+        def changed(*args, **kwargs):
+            plan = real(*args, **kwargs)
+            self.session(codex, "22222222-2222-2222-2222-222222222222")
+            return plan
+
+        with mock.patch.object(app_module, "_full_sync_chat_plan", changed):
+            with self.assertRaises(SafetyPreconditionError):
+                run_handoff(desktop)
+        self.assertFalse((self.cloud / "skills" / "tool.md").exists())
+        self.assertFalse(read_board(self.handoff_root).records)
+
+    def test_failed_project_step_keeps_incoming_generation_pending_until_retry(self) -> None:
+        desktop, desktop_codex = self.machine("desktop")
+        laptop, laptop_codex = self.machine("laptop")
+        for root in (desktop_codex, laptop_codex):
+            self.write(root / ".codex-global-state.json", '{"local-projects":{}}')
+        self.write(desktop_codex / "skills" / "tool.md", "one")
+        sent = run_handoff(desktop)
+        with mock.patch("codexsync.app.sync_projects", side_effect=app_module.ProjectsNotCarried("unavailable")):
+            partial = run_handoff(laptop)
+        self.assertIn("projects", partial.steps_not_done)
+        self.assertEqual(partial.deferred, ("desktop",))
+        self.assertEqual([r.handoff_id for r in read_board(self.handoff_root).pending("laptop")], [sent.record.handoff_id])
+        retried = run_handoff(laptop)
+        self.assertEqual(retried.deferred, ())
+        self.assertEqual(read_board(self.handoff_root).pending("laptop"), [])
+
+    def test_forced_undelivered_generation_is_not_acknowledged(self) -> None:
+        desktop, desktop_codex = self.machine("desktop")
+        laptop, _ = self.machine("laptop")
+        self.write(desktop_codex / "skills" / "tool.md", "one")
+        sent = run_handoff(desktop)
+        (self.cloud / "skills" / "tool.md").unlink()
+        result = run_handoff(laptop, wait_seconds=0, accept_undelivered=True)
+        self.assertEqual(result.deferred, ("desktop",))
+        self.assertEqual([r.handoff_id for r in read_board(self.handoff_root).pending("laptop")], [sent.record.handoff_id])
+
     def test_cooperative_stop_joins_the_chat_scan_before_any_handoff_write(self) -> None:
         from codexsync import session_catalog
         from codexsync.cancellation import CancellationToken, OperationCancelled
@@ -382,6 +528,8 @@ class RunHandoffTests(_Workspace):
     def test_one_machine_hands_off_and_the_next_loads_it(self) -> None:
         desktop, desktop_codex = self.machine("desktop")
         laptop, laptop_codex = self.machine("laptop")
+        for root in (desktop_codex, laptop_codex):
+            self.write(root / ".codex-global-state.json", '{"local-projects":{}}')
         self.write(desktop_codex / "skills" / "tool.md", "from the desktop")
         self.session(desktop_codex, "11111111-1111-1111-1111-111111111111")
 
@@ -451,6 +599,9 @@ class RunHandoffTests(_Workspace):
         self.write(desktop_codex / "skills" / "tool.md", "from the desktop")
         self.session(desktop_codex, "11111111-1111-1111-1111-111111111111")
         preview = app_module.preview_full_sync(desktop)
+        summary = app_module.summarize_full_sync(preview)
+        self.assertEqual(summary.source_coverage.local_only, 1)
+        self.assertEqual(summary.source_coverage.observed_at_utc, preview.chats.created_at_utc)
         self.assertEqual(preview.machine, "desktop")
         self.assertEqual(preview.files.plan.action_count, 1, "the skill file")
         self.assertEqual(

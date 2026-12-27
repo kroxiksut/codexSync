@@ -25,6 +25,9 @@ of acting on a picture the user was shown a minute ago.
 """
 from __future__ import annotations
 
+from ..project_visibility import load_hidden_projects, local_visibility_path, set_project_hidden
+from ..app import build_working_directory
+
 from dataclasses import dataclass, field
 import hashlib
 from enum import Enum
@@ -571,6 +574,7 @@ class Controller:
             else:
                 scope = build_working_set(
                     self._config_path, projects=projects, chats=chats, progress=progress,
+                    source_machine=source_machine, target_machine=target_machine,
                 )
             write_working_set(
                 self._config_path, scope,
@@ -579,6 +583,20 @@ class Controller:
             return scope
 
         return run(go)
+
+    def preview_working_set(
+        self, *, projects: tuple[str, ...], chats: tuple[str, ...],
+        source_machine: str, target_machine: str, progress=None,
+    ) -> Outcome:
+        return run(lambda: build_working_set(
+            self._config_path, projects=projects, chats=chats, progress=progress,
+            source_machine=source_machine, target_machine=target_machine,
+        ))
+
+    def working_directory(self, *, source_machine: str, target_machine: str, progress=None) -> Outcome:
+        return run(lambda: build_working_directory(
+            self._config_path, source_machine=source_machine, target_machine=target_machine, progress=progress,
+        ))
 
     def working_set(self, *, source_machine: str, target_machine: str) -> Outcome:
         """The stored working set for this pair of machines."""
@@ -616,6 +634,7 @@ class Controller:
                 progress=progress,
                 scope=None if scope.is_empty else build_working_set(
                     self._config_path, projects=scope.projects, chats=scope.chats,
+                    source_machine=source_machine, target_machine=target_machine,
                 ),
                 conflict_policy=conflict_policy,
             )
@@ -1023,6 +1042,12 @@ class Controller:
         """
         return run(lambda: check_project_files(self._config_path, publish=True))
 
+    def project_visibility(self) -> Outcome:
+        return run(lambda: load_hidden_projects(local_visibility_path(self._config_path)))
+
+    def set_project_visibility(self, project_id: str, *, hidden: bool) -> Outcome:
+        return run(lambda: set_project_hidden(local_visibility_path(self._config_path), project_id, hidden=hidden))
+
     def project_places(self) -> Outcome:
         """Where each project of another machine is on this one (D-033). Reads only."""
         return run(lambda: project_places(self._config_path))
@@ -1030,6 +1055,7 @@ class Controller:
     def place_project(
         self, project_id: str, *, path: str | None = None, skip: bool = False, forget: bool = False,
         whole_folder: bool = True,
+        root_pairs: tuple[tuple[str, str], ...] | None = None,
     ) -> Outcome:
         """Remember where another machine's project is here, or not to carry it (D-033).
 
@@ -1038,6 +1064,7 @@ class Controller:
         """
         return run(lambda: place_project(
             self._config_path, project_id, path=path, skip=skip, forget=forget, whole_folder=whole_folder,
+            root_pairs=root_pairs,
         ))
 
     def project_removals(self) -> Outcome:

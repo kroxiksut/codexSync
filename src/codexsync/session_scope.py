@@ -33,6 +33,7 @@ import json
 from pathlib import Path
 
 from .chat_directory import ChatDirectory, ChatEntry
+from .session_catalog import SessionState
 from .fs_replace import write_json_atomically
 
 __all__ = [
@@ -113,14 +114,18 @@ def build_session_scope(
     wanted_projects, unresolved_projects = _resolve_projects(directory, projects)
     chosen: dict[str, ChatEntry] = {}
     unresolved_chats: list[str] = []
+    usable = {SessionState.ACTIVE, SessionState.ARCHIVED}
 
     for chat in directory.chats:
-        if chat.project_id and chat.project_id in wanted_projects:
+        if chat.state in usable and chat.project_id and chat.project_id in wanted_projects:
             chosen[chat.session_id] = chat
     for reference in chats:
         found = directory.find(reference)
-        if not found and reference.strip():
+        exact = tuple(chat for chat in found if chat.session_id.casefold() == reference.strip().casefold())
+        found = exact or found
+        if (len(found) != 1 or found[0].state not in usable) and reference.strip():
             unresolved_chats.append(reference)
+            continue
         for chat in found:
             chosen[chat.session_id] = chat
 
@@ -131,7 +136,7 @@ def build_session_scope(
     while changed:
         changed = False
         for chat in directory.chats:
-            if chat.parent_id and chat.parent_id in chosen and chat.session_id not in chosen:
+            if chat.state in usable and chat.parent_id and chat.parent_id in chosen and chat.session_id not in chosen:
                 chosen[chat.session_id] = chat
                 changed = True
 
@@ -169,11 +174,10 @@ def _resolve_projects(
     """Project ids the references name, and the references that name none."""
     wanted: set[str] = set()
     unresolved: list[str] = []
-    by_name = {
-        (view.name or "").casefold(): project_id
-        for project_id, view in directory.projects.items()
-        if view.name
-    }
+    by_name: dict[str, set[str]] = {}
+    for project_id, view in directory.projects.items():
+        if view.name:
+            by_name.setdefault(view.name.casefold(), set()).add(project_id)
     for reference in projects:
         value = reference.strip()
         if not value:
@@ -181,9 +185,9 @@ def _resolve_projects(
         if value in directory.projects:
             wanted.add(value)
             continue
-        matched = by_name.get(value.casefold())
-        if matched:
-            wanted.add(matched)
+        matched = by_name.get(value.casefold(), set())
+        if len(matched) == 1:
+            wanted.update(matched)
         else:
             unresolved.append(value)
     return wanted, unresolved
@@ -193,6 +197,34 @@ def scope_path_for(plans_dir: Path, source_machine: str, target_machine: str) ->
     """Where a pair of machines keeps its working set."""
     pair = f"{_file_safe(source_machine)}-{_file_safe(target_machine)}"
     return plans_dir / f"sessions-scope-{pair}.json"
+
+
+def target_scope_path(plans_dir: Path, target_machine: str) -> Path:
+    """A target's standing choice survives a change of sender."""
+    key = hashlib.sha256(target_machine.encode("utf-8")).hexdigest()
+    return plans_dir / f"sessions-target-scope-{key}.json"
+
+
+def save_target_scope(scope: SessionScope, plans_dir: Path, target_machine: str) -> Path:
+    return save_session_scope(scope, target_scope_path(plans_dir, target_machine))
+
+
+def read_target_scope(plans_dir: Path, source_machine: str, target_machine: str) -> SessionScope:
+    current = target_scope_path(plans_dir, target_machine)
+    if current.exists():
+        return load_session_scope(current)
+    # Legacy names contain a pair without separate machine fields. Multiple
+    # possible matches must never be combined or silently preferred.
+    suffix = f"-{_file_safe(target_machine)}.json"
+    candidates = sorted(path for path in plans_dir.glob("sessions-scope-*.json")
+                        if path.name.endswith(suffix))
+    if not candidates:
+        return SessionScope()
+    choices = [load_session_scope(path) for path in candidates]
+    if len({(tuple(sorted(s.projects)), tuple(sorted(s.chats))) for s in choices}) > 1:
+        raise ValueError(f"Different legacy working sets may belong to {target_machine!r}; "
+                         "save an explicit working set for this target")
+    return choices[0]
 
 
 def save_session_scope(scope: SessionScope, path: Path) -> Path:

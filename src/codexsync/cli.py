@@ -8,6 +8,7 @@ import os
 import signal
 import sys
 import threading
+from .project_visibility import ProjectVisibilityError, load_hidden_projects, local_visibility_path, set_project_hidden
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -62,6 +63,7 @@ from .app import (
     record_format_migrations,
     save_transfer_plan,
     scan_chats,
+    build_working_directory,
     scan_session_transfer,
     build_working_set,
     load_session_scope,
@@ -926,6 +928,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--expand", action="store_true", help="Also count the chats it covers now (reads every chat)",
     )
     sessions_scope.add_argument("--json", action="store_true", dest="as_json", help="Machine-readable output")
+    working_catalog = sessions_sub.add_parser(
+        "working-catalog", help="List local and published projects for a working set; writes nothing",
+    )
+    working_catalog.add_argument("--source-machine", required=True)
+    working_catalog.add_argument("--target-machine", required=True)
+    working_catalog.add_argument("--json", action="store_true", dest="as_json", help="Machine-readable output")
     sessions_resolve = sessions_sub.add_parser(
         "resolve", help="Record one versioned choice between two divergent branches"
     )
@@ -1056,6 +1064,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--all", action="store_true", help="List every project, not only those without a folder here or in doubt",
     )
     projects_places.add_argument("--json", action="store_true", dest="as_json", help="Machine-readable output")
+    visibility = projects_sub.add_parser("visibility", help="List or change projects hidden in codexSync on this machine")
+    visibility_action = visibility.add_mutually_exclusive_group()
+    visibility_action.add_argument("--hide", metavar="PROJECT_ID")
+    visibility_action.add_argument("--show", metavar="PROJECT_ID")
     projects_place = projects_sub.add_parser(
         "place",
         help=(
@@ -1066,12 +1078,15 @@ def build_parser() -> argparse.ArgumentParser:
     projects_place.add_argument("project", help="The project's name or id, as `projects places` shows it")
     place_how = projects_place.add_mutually_exclusive_group(required=True)
     place_how.add_argument("--path", default=None, help="The project's folder on this machine")
+    place_how.add_argument("--root", nargs=2, action="append", metavar=("SOURCE_ROOT", "TARGET_ROOT"),
+                           help="Explicit root pair; repeat for each root of a project")
     place_how.add_argument("--skip", action="store_true", help="Do not carry this project to this machine")
     place_how.add_argument("--forget", action="store_true", help="Forget what this machine was told about it")
     projects_place.add_argument(
         "--only-this", action="store_true",
         help="Learn only this project's folder, not the folder above it for its neighbours",
     )
+    projects_place.add_argument("--peer", help="Machine that published the roots being placed")
 
     projects_removed = projects_sub.add_parser(
         "removed",
@@ -1358,6 +1373,17 @@ def _print_full_preview(summary, config_path: Path, *, title: str) -> None:
     conflicts = f", {summary.file_conflicts} conflict(s)" if summary.file_conflicts else ""
     print(f"  files: {summary.files} action(s){conflicts}")
     print(f"  chats: {summary.chats_to_cloud} to the cloud copy, {summary.chats_to_codex} into .codex")
+    coverage = getattr(summary, "source_coverage", None)
+    if coverage is not None:
+        print(
+            f"  local history branches compared with mirror at {coverage.observed_at_utc}: "
+            f"identical={coverage.identical}, local_only={coverage.local_only}, "
+            f"local_ahead={coverage.local_ahead}, mirror_ahead={coverage.mirror_ahead}, "
+            f"diverged={coverage.diverged}, unknown={coverage.unknown}"
+        )
+        if coverage.local_unidentified:
+            print("  some local history files could not be identified")
+        print("  other machines' current local histories were not checked")
     if summary.chats_to_decide:
         print(
             f"  chats that need a decision first: {summary.chats_to_decide} "
@@ -1387,7 +1413,10 @@ def _print_handoff_result(result) -> None:
         print("  catalogue checked against file paths; visibility and latest chat pages are not verified")
     else:
         print("  chat visibility not checked: the catalogue was absent, unavailable, or not checked")
-    print(f"  loaded from: {', '.join(result.taken) or 'nothing new'}")
+    deferred = getattr(result, "deferred", ())
+    print(f"  {'processed from' if deferred else 'loaded from'}: {', '.join(result.taken) or 'nothing new'}")
+    if deferred:
+        print(f"  handoffs not acknowledged; the next sync retries: {', '.join(deferred)}")
     print(f"  files written: {result.sync_actions}, chats written: {result.session_actions}")
     files_held = getattr(result, "files_held_back", 0)
     chats_held = getattr(result, "chats_held_back", 0)
@@ -2613,7 +2642,8 @@ def main(argv: list[str] | None = None) -> int:
             projects = tuple(args.project) + (stored.projects if stored else ())
             chats = tuple(args.chat) + (stored.chats if stored else ())
             scope = (
-                build_working_set(config_path, projects=projects, chats=chats)
+                build_working_set(config_path, projects=projects, chats=chats,
+                                  source_machine=args.source_machine, target_machine=args.target_machine)
                 if projects or chats else None
             )
             if scope is not None and args.save_scope:
@@ -2937,6 +2967,18 @@ def main(argv: list[str] | None = None) -> int:
             _print_project_files(shown, limit=None)
             return int(ExitCode.OK)
 
+        if args.command == "projects" and args.projects_command == "visibility":
+            path = local_visibility_path(config_path)
+            if args.hide is not None or args.show is not None:
+                hidden = set_project_hidden(path, args.hide if args.hide is not None else args.show,
+                                            hidden=args.hide is not None)
+            else:
+                hidden = load_hidden_projects(path)
+            print("Projects hidden in codexSync on this machine:")
+            for project_id in sorted(hidden):
+                print(f"  {project_id}")
+            return int(ExitCode.OK)
+
         if args.command == "projects" and args.projects_command == "places":
             report = project_places(config_path)
             if args.as_json:
@@ -2948,7 +2990,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "projects" and args.projects_command == "place":
             learned = place_project(
                 config_path, args.project, path=args.path, skip=args.skip, forget=args.forget,
-                whole_folder=not args.only_this,
+                whole_folder=not args.only_this, peer=args.peer,
+                root_pairs=tuple(map(tuple, args.root)) if args.root else None,
             )
             print(f"Remembered for {learned.machine} ({len(learned.places)} folder(s), "
                   f"{len(learned.skipped)} project(s) not carried).")
@@ -3066,12 +3109,20 @@ def main(argv: list[str] | None = None) -> int:
                 recount_state(config_path)
             return _print_summary(read_home_summary(config_path), as_json=args.as_json)
 
+        if args.command == "sessions" and args.sessions_command == "working-catalog":
+            directory = build_working_directory(
+                config_path, source_machine=args.source_machine, target_machine=args.target_machine,
+            )
+            print_chat_tree(directory, include_sub_threads=True, include_invalid=True, as_json=args.as_json)
+            return int(ExitCode.OK)
+
         if args.command == "sessions" and args.sessions_command == "scope":
             scope = read_working_set(
                 config_path, source_machine=args.source_machine, target_machine=args.target_machine,
             )
             if args.expand and not scope.is_empty:
-                scope = build_working_set(config_path, projects=scope.projects, chats=scope.chats)
+                scope = build_working_set(config_path, projects=scope.projects, chats=scope.chats,
+                                          source_machine=args.source_machine, target_machine=args.target_machine)
             return _print_scope(scope, args, as_json=args.as_json)
 
         if args.command == "state-backup":
@@ -3219,7 +3270,7 @@ def main(argv: list[str] | None = None) -> int:
 
         return int(ExitCode.BAD_INPUT)
 
-    except ConfigError as exc:
+    except (ConfigError, ProjectVisibilityError) as exc:
         LOG.error("Configuration error: %s", exc)
         return int(ExitCode.BAD_INPUT)
     except SafetyPreconditionError as exc:

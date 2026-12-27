@@ -102,6 +102,17 @@ class _Sandbox(unittest.TestCase):
 
 
 class PageCatalogTests(_Sandbox):
+    def test_doctor_does_not_confirm_visibility_of_ambiguous_chat_files(self) -> None:
+        from codexsync.preflight import _check_session_visibility
+
+        self.write(self.local, BASE_REL, _base(5))
+        self.write(self.local, f"sessions/2026/09/27/{BASE_NAME}", _base(8))
+        placements = ThreadPlacements(PlacementStatus.AVAILABLE, {CHAT: BASE_REL})
+        with mock.patch("codexsync.preflight.read_thread_placements", return_value=placements):
+            result = _check_session_visibility(self.local, scan_sessions(self.local))
+        self.assertEqual(result.status, "WARN")
+        self.assertIn("unresolved_files=2", result.details)
+
     def test_doctor_warns_when_catalogue_points_to_the_older_page(self) -> None:
         from codexsync.preflight import _check_session_visibility
 
@@ -112,6 +123,7 @@ class PageCatalogTests(_Sandbox):
             result = _check_session_visibility(self.local, scan_sessions(self.local))
         self.assertEqual(result.status, "WARN")
         self.assertIn("listed_at_another_path=1", result.details)
+        self.assertIn("listed_at_older_page=1", result.details)
         self.assertNotIn("rebuild", result.details.lower())
 
     def test_doctor_does_not_confirm_a_thread_whose_path_is_unknown(self) -> None:

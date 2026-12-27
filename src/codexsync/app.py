@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import shutil
+import stat
 import time
 import uuid
 from dataclasses import dataclass, replace
@@ -125,7 +126,8 @@ from .project_files import (
 )
 from .guardian_runner import GuardianRunner
 from .guardian_store import GuardianStore
-from .chat_directory import ChatDirectory, ChatEntry, ChatKind, build_chat_directory
+from .chat_directory import ChatDirectory, ChatEntry, ChatKind, build_chat_directory, directory_from_catalog
+from .working_catalog import merge_working_directories, published_directory
 from .chat_move import ChatMovePlan, apply_chat_moves_to_state, build_chat_move_plan
 from .guardian_schema import (
     build_binding_value,
@@ -201,11 +203,14 @@ from .session_scope import (
     load_session_scope,
     save_session_scope,
     scope_path_for,
+    read_target_scope,
+    save_target_scope,
     _file_safe as _scope_file_safe,
 )
 from .semantic_transfer import (
     BranchResolution,
     ResolutionChoice,
+    SourceCoverage,
     TransferAction,
     TransferItem,
     TransferPlan,
@@ -228,6 +233,7 @@ from .semantic_transfer import (
     plan_scope,
     prefer_catalogued_copies,
     save_transfer_plan,
+    source_coverage,
     transfer_direction,
 )
 from .semantic_store import SemanticStore
@@ -939,7 +945,10 @@ def _plans_dir(cfg: AppConfig) -> Path:
 def read_working_set(config_path: Path, *, source_machine: str, target_machine: str) -> SessionScope:
     """The stored working set for this pair of machines, or an empty one."""
     cfg = load_config(config_path)
-    return load_session_scope(scope_path_for(_plans_dir(cfg), source_machine, target_machine))
+    try:
+        return read_target_scope(_plans_dir(cfg), source_machine, target_machine)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
 
 
 def write_working_set(
@@ -951,9 +960,7 @@ def write_working_set(
 ) -> Path:
     """Store the chosen projects and chats beside the conflict resolutions."""
     cfg = load_config(config_path)
-    return save_session_scope(
-        scope, scope_path_for(_plans_dir(cfg), source_machine, target_machine)
-    )
+    return save_target_scope(scope, _plans_dir(cfg), target_machine)
 
 
 def build_working_set(
@@ -961,6 +968,8 @@ def build_working_set(
     *,
     projects: tuple[str, ...] = (),
     chats: tuple[str, ...] = (),
+    source_machine: str | None = None,
+    target_machine: str | None = None,
     progress: ProgressCallback | None = None,
 ) -> SessionScope:
     """Expand chosen projects and chats into the sessions they cover. Reads only.
@@ -970,12 +979,68 @@ def build_working_set(
     not appear in Codex here, and that is worth knowing before the transfer
     rather than after it.
     """
+    directory = build_working_directory(config_path, source_machine=source_machine,
+                                        target_machine=target_machine, progress=progress)
     cfg = load_config(config_path)
-    directory = scan_chats(config_path, progress=progress)
     return build_session_scope(
         directory, projects=projects, chats=chats,
         placements=read_thread_placements(locate_local_state_dir(cfg)),
     )
+
+
+def build_working_directory(
+    config_path: Path, *, source_machine: str | None = None, target_machine: str | None = None,
+    progress: ProgressCallback | None = None,
+) -> ChatDirectory:
+    """Read the local, mirrored and published catalogue used by a working set."""
+    cfg = load_config(config_path)
+    target = target_machine or _handoff_machine(cfg)
+    # An explicitly configured but missing directory must not fall back to the
+    # user's real Codex installation while building a working catalogue.
+    configured = cfg.paths.local_state_dir
+    if configured is not None:
+        configured = configured.expanduser()
+        try:
+            if not stat.S_ISDIR(configured.stat().st_mode):
+                raise ConfigError(f"Local Codex directory is not a directory: {configured}")
+        except FileNotFoundError as exc:
+            raise ConfigError(f"Local Codex directory does not exist: {configured}") from exc
+    local = locate_local_state_dir(cfg)
+    try:
+        if not stat.S_ISDIR(local.stat().st_mode):
+            raise ConfigError(f"Local Codex directory is not a directory: {local}")
+    except FileNotFoundError as exc:
+        raise ConfigError(f"Local Codex directory does not exist: {local}") from exc
+    try:
+        (local / ".codex-global-state.json").stat()
+    except FileNotFoundError:
+        # A new installation can have no project state yet. Session files and
+        # publications still provide a read-only working catalogue.
+        directory = directory_from_catalog(local, {}, {}, "electron-v2", with_titles=False,
+                                           max_line_bytes=cfg.semantic.max_jsonl_line_bytes, progress=progress)
+    else:
+        directory = scan_chats(config_path, source_machine=source_machine, target_machine=target, progress=progress)
+    peers = []
+    publications = []
+    if cfg.state.manifest_file is not None:
+        board = read_project_board(projects_root(cfg))
+        publications = [pub for pub in board.others(target)
+                        if source_machine is None or pub.machine == source_machine]
+    mirror = cfg.paths.cloud_root_dir
+    catalog = scan_sessions(mirror, max_line_bytes=cfg.semantic.max_jsonl_line_bytes, progress=progress)
+    rules = path_rules(cfg)
+    for publication in publications:
+        peers.append(published_directory(
+            mirror, publication, catalog, target=target, rules=rules,
+            max_line_bytes=cfg.semantic.max_jsonl_line_bytes,
+        ))
+    if not publications:
+        peers.append(directory_from_catalog(
+            mirror, directory.projects, {}, directory.schema_id, catalog=catalog, with_titles=False,
+            rules=rules, source_machine=source_machine, target_machine=target,
+            max_line_bytes=cfg.semantic.max_jsonl_line_bytes,
+        ))
+    return merge_working_directories(directory, peers)
 
 
 def suggest_path_mappings(
@@ -1347,6 +1412,8 @@ class PlaceStatus(str, Enum):
     HERE = "HERE"
     #: Here, without a folder: its chats can be read, its files are elsewhere.
     MISSING_HERE = "MISSING_HERE"
+    #: The OS could not establish whether the folder is present.
+    UNAVAILABLE = "UNAVAILABLE"
     #: Not here yet; the next sync adds it at ``here``.
     COMING = "COMING"
     #: Not here yet; its root is another system's path and nothing places it,
@@ -1378,7 +1445,22 @@ class ProjectPlace:
 
     @property
     def without_folder(self) -> bool:
-        return self.status in {PlaceStatus.UNPLACED, PlaceStatus.MISSING_HERE}
+        return self.status in {PlaceStatus.UNPLACED, PlaceStatus.MISSING_HERE, PlaceStatus.UNAVAILABLE}
+
+
+def _project_folder_status(roots: Sequence[str]) -> PlaceStatus:
+    """Every root must exist; keep inaccessible paths distinct from missing ones."""
+    unavailable = False
+    missing = not roots
+    for root in roots:
+        try:
+            if not stat.S_ISDIR(Path(root).stat().st_mode):
+                missing = True
+        except (FileNotFoundError, NotADirectoryError):
+            missing = True
+        except (OSError, ValueError):
+            unavailable = True
+    return PlaceStatus.UNAVAILABLE if unavailable else PlaceStatus.MISSING_HERE if missing else PlaceStatus.HERE
 
 
 @dataclass(frozen=True, slots=True)
@@ -1445,7 +1527,7 @@ def project_places(config_path: Path) -> PlacesReport:
             here: tuple[str, ...] = ()
             if project_id in local:
                 here = here_roots.get(project_id, ())
-                status = PlaceStatus.HERE if any(_folder_exists(item) for item in here) else PlaceStatus.MISSING_HERE
+                status = _project_folder_status(here)
             elif project_id in skipped:
                 status = PlaceStatus.SKIPPED
             else:
@@ -1454,12 +1536,12 @@ def project_places(config_path: Path) -> PlacesReport:
                     wanted = {root_key(item) for item in here}
                     # The merge matches a project by its folder too, under another id.
                     same_folder = [roots for roots in here_roots.values() if wanted & {root_key(r) for r in roots}]
-                    if same_folder:
+                    if same_folder and (len(same_folder) != 1 or
+                                        {root_key(r) for r in same_folder[0]} != wanted):
+                        status = PlaceStatus.AMBIGUOUS
+                    elif same_folder:
                         here = same_folder[0]
-                        status = (
-                            PlaceStatus.HERE if any(_folder_exists(item) for item in here)
-                            else PlaceStatus.MISSING_HERE
-                        )
+                        status = _project_folder_status(here)
                     else:
                         status = PlaceStatus.COMING
                 except RootNotPlaced:
@@ -1470,10 +1552,7 @@ def project_places(config_path: Path) -> PlacesReport:
                     })
                     if len(known) == 1:
                         here = here_roots.get(known[0], ())
-                        status = (
-                            PlaceStatus.HERE if any(_folder_exists(item) for item in here)
-                            else PlaceStatus.MISSING_HERE
-                        )
+                        status = _project_folder_status(here)
                 except RootMappingAmbiguous:
                     status = PlaceStatus.AMBIGUOUS
             suggestions: tuple[str, ...] = ()
@@ -1493,6 +1572,8 @@ def place_project(
     project: str,
     *,
     path: str | None = None,
+    root_pairs: tuple[tuple[str, str], ...] | None = None,
+    peer: str | None = None,
     skip: bool = False,
     forget: bool = False,
     whole_folder: bool = True,
@@ -1505,8 +1586,8 @@ def place_project(
     ``whole_folder`` the folder above is learned too when both ends share the
     project's folder name, so its neighbours need no question.
     """
-    if sum((path is not None, skip, forget)) != 1:
-        raise ConfigError("Give exactly one of a folder, skip or forget")
+    if sum((path is not None, root_pairs is not None, skip, forget)) != 1:
+        raise ConfigError("Give exactly one of a folder, root pairs, skip or forget")
     cfg = load_config(config_path)
     machine = _handoff_machine(cfg)
     root = places_root(cfg)
@@ -1521,7 +1602,8 @@ def place_project(
     # This machine's file says which system wrote it; it is this one, now.
     current = replace(board.own(machine), system=this_system())
     report = project_places(config_path)
-    matches = [
+    exact = [item for item in report.projects if item.project_id == project]
+    matches = exact or [
         item for item in report.projects
         if item.project_id == project or (item.name and item.name.casefold() == project.casefold())
     ]
@@ -1539,20 +1621,36 @@ def place_project(
     elif skip:
         updated = learn_skip(current, project_id=item.project_id, name=item.name, peer=item.peers[0])
     else:
-        assert path is not None
-        here = path.strip()
-        if path_flavor(here) is None or not _native_here(here):
-            raise ConfigError(f"Not an absolute path on this machine: {path!r}")
-        if len(item.there) != 1:
-            raise ConfigError(f"Project {item.name!r} has {len(item.there)} folders there; only one can be placed")
+        selected_peer = peer or item.peers[0]
+        if selected_peer not in item.peers:
+            raise ConfigError(f"Project {item.name!r} is not published by {selected_peer!r}")
+        publication = read_project_board(projects_root(cfg)).publications[selected_peer]
+        there_roots = project_root_paths("electron-v2", publication.projects[item.project_id])
+        if root_pairs is None:
+            if len(there_roots) != 1:
+                raise ConfigError(f"Project {item.name!r} has {len(there_roots)} folders there; give explicit root pairs")
+            root_pairs = ((there_roots[0], path or ""),)
+        expected = {root_key(root) for root in there_roots}
+        supplied = [root_key(there) for there, _ in root_pairs]
+        targets = [here.strip() for _, here in root_pairs]
+        if not expected or set(supplied) != expected or len(supplied) != len(expected):
+            raise ConfigError("Give exactly one pair for every published root")
+        if any(path_flavor(here) is None or not _native_here(here) for here in targets):
+            raise ConfigError("Every target must be an absolute path on this machine")
+        if len({root_key(here) for here in targets}) != len(targets):
+            raise ConfigError("Target roots must be distinct")
+        for there, _ in root_pairs:
+            if any(place.peer == selected_peer and root_key(place.there) == root_key(there)
+                   and place.project_id and place.project_id != item.project_id for place in current.places):
+                raise ConfigError("A source root is already placed for another project")
         updated = current
-        for peer in item.peers:
+        for (there, _), here in zip(root_pairs, targets):
             updated = learn_place(
-                updated, peer=peer, there=item.there[0], here=here,
-                project_id=item.project_id, name=item.name, whole_folder=whole_folder,
+                updated, peer=selected_peer, there=there, here=here,
+                project_id=item.project_id, name=item.name, whole_folder=whole_folder and len(root_pairs) == 1,
             )
-        if not _folder_exists(here):
-            LOG.warning("project %s placed at %s, which does not exist here yet", item.name, here)
+            if not _folder_exists(here):
+                LOG.warning("project %s placed at %s, which does not exist here yet", item.name, here)
     write_places(root, updated)
     LOG.info("folder places of %s written to %s", machine, root)
     return updated
@@ -3710,11 +3808,23 @@ class HandoffResult:
     source: str | None = None
     #: A missing value means the catalogue check did not produce a result.
     catalogue_status: RefreshStatus | None = None
+    #: Incoming generations not acknowledged because delivery or a step was incomplete.
+    deferred: tuple[str, ...] = ()
 
     @property
     def catalogue_checked(self) -> bool:
         """Whether the limited file-to-catalogue comparison could run."""
         return self.catalogue_status not in (None, RefreshStatus.NO_CATALOGUE, RefreshStatus.UNAVAILABLE)
+
+    @property
+    def needs_attention(self) -> bool:
+        """Shared summary for the window and watcher; visibility remains unverified."""
+        return bool(
+            not self.catalogue_checked or self.deferred or self.steps_not_done
+            or self.chats_not_loaded or self.chats_held_back or self.files_held_back
+            or self.chats_codex_ignores or self.chats_codex_will_list or self.chats_codex_does_not_list
+            or self.project_files_behind
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -3822,6 +3932,11 @@ def _wait_for_delivery(
             cancellation.checkpoint()
         current = fingerprints.files(cfg, wanted=wanted)
         late = [item for item in (delivery(record, current) for record in waiting) if not item.delivered]
+        if not late:
+            # A cloud client can replace a file while preserving its timestamp
+            # and size. Confirm a candidate delivery using the actual bytes.
+            current = fingerprints.files(cfg, wanted=wanted, fresh=True)
+            late = [item for item in (delivery(record, current) for record in waiting) if not item.delivered]
         waited = monotonic() - started
         if not late:
             return waited
@@ -3990,6 +4105,7 @@ def run_handoff(
         if wait_seconds is None:
             wait_seconds = float(cfg.handoff.delivery_wait_minutes) * 60.0
         waited = 0.0
+        delivery_confirmed = True
         if pending:
             try:
                 waited = _wait_for_delivery(
@@ -3999,6 +4115,7 @@ def run_handoff(
             except HandoffNotDelivered as exc:
                 if not accept_undelivered:
                     raise
+                delivery_confirmed = False
                 LOG.warning("loading anyway, as asked: %s", exc)
 
         # Chats first, and read-only: a decision found here stops the run before
@@ -4034,6 +4151,17 @@ def run_handoff(
                     if item.action is TransferAction.BLOCKED_CONFLICT and FORMAT_MIGRATION not in item.codes
                 ),
                 collisions=sum(1 for item in unresolved if item.action is TransferAction.BLOCKED_TARGET_COLLISION),
+            )
+        # Settings may be committed before the chat transfer. Revalidate the
+        # complete chat plan first so a newly arrived source chat cannot leave
+        # settings written against a plan we already know is stale.
+        fresh, _, _ = _rebuild_transfer_plan(
+            cfg, locate_local_state_dir(cfg), cfg.paths.cloud_root_dir, plan, resolutions_path,
+            parse_cache=parse_cache,
+        )
+        if fresh.plan_id != plan.plan_id:
+            raise SafetyPreconditionError(
+                "Chat source changed during planning; nothing was written. Run sync again.", code="PLAN_CHANGED",
             )
         plan_path = plans / f"handoff-sessions-plan-{pair}.json"
         save_transfer_plan(plan, plan_path)
@@ -4140,9 +4268,11 @@ def run_handoff(
     # start Codex" and stop "not loaded here" for work that never came (CS-503).
     one_way_out = (direction or cfg.sync.direction) == "to_cloud"
     taken = () if one_way_out else tuple(pending)
+    acknowledged = taken if delivery_confirmed and not skipped else ()
+    deferred = tuple(item.machine for item in pending) if not acknowledged else ()
     try:
         record = record_handoff(
-            root, machine, files=own_files, taken=taken, new_handoff=handed_off,
+            root, machine, files=own_files, taken=acknowledged, new_handoff=handed_off,
         )
     except HandoffError as exc:
         # Settings and chats are written; the owed mark stays, so the next
@@ -4169,6 +4299,7 @@ def run_handoff(
     )
     return HandoffResult(
         machine=machine,
+        deferred=deferred,
         source=source,
         catalogue_status=catalogue.plan.status if catalogue else None,
         projects_added=len(projects.plan.added) if projects else 0,
@@ -4244,6 +4375,7 @@ def _full_sync_chat_plan(
     stored_scope = read_working_set(config_path, source_machine=source, target_machine=machine)
     scope = None if stored_scope.is_empty else build_working_set(
         config_path, projects=stored_scope.projects, chats=stored_scope.chats,
+        source_machine=source, target_machine=machine,
     )
     plan = scan_session_transfer(
         config_path, source_machine=source, target_machine=machine,
@@ -4296,6 +4428,7 @@ class FullSyncSummary:
     project_changes: int | None
     waiting_for: tuple[str, ...]
     volatile: bool
+    source_coverage: SourceCoverage | None = None
 
 
 def summarize_full_sync(preview: FullSyncPreview) -> FullSyncSummary:
@@ -4313,6 +4446,7 @@ def summarize_full_sync(preview: FullSyncPreview) -> FullSyncSummary:
         project_changes=projects.plan.action_count if projects is not None else None,
         waiting_for=preview.waiting_for,
         volatile=preview.volatile,
+        source_coverage=source_coverage(plan),
     )
 
 
@@ -4500,7 +4634,9 @@ def watch_handoff(
             say("notify.failed", reason=type(exc).__name__)
             return False
         else:
-            if result.taken and (
+            if result.deferred:
+                notify("notify.handoff_deferred", machine=", ".join(result.deferred))
+            elif result.taken and (
                 result.chats_codex_does_not_list or result.chats_codex_will_list
                 or result.chats_codex_ignores or result.steps_not_done
             ):

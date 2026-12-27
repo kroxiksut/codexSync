@@ -139,7 +139,9 @@ class SendOnlyRunTakesNothingTests(_Workspace):
 
     def test_a_send_only_run_leaves_the_other_handoff_pending(self) -> None:
         desktop, desktop_codex = self.machine("desktop")
-        laptop, _ = self.machine("laptop")
+        laptop, laptop_codex = self.machine("laptop")
+        for root in (desktop_codex, laptop_codex):
+            self.write(root / ".codex-global-state.json", '{"local-projects":{}}')
         self.write(desktop_codex / "skills" / "tool.md", "from desktop")
         run_handoff(desktop)
 

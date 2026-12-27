@@ -63,6 +63,8 @@ def load_manifest(path: Path | None, data_version: int, *, machine_id: str | Non
         raise ConfigError(f"Manifest file cannot be read: {path}. {exc}") from exc
     if not isinstance(raw, dict):
         raise ConfigError(f"Manifest file is not a JSON object: {path}")
+    if "format" in raw and raw["format"] != MANIFEST_FORMAT:
+        raise ConfigError(f"Unsupported manifest format: {path}. Keep the file and use a compatible version.")
 
     raw_version = raw.get("data_version", data_version)
     if isinstance(raw_version, bool) or not isinstance(raw_version, int):

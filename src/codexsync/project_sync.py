@@ -110,6 +110,8 @@ NO_ROOT = "NO_ROOT"
 NO_PLACE_HERE = "NO_PLACE_HERE"
 #: Two projects of one machine, with different roots, map onto one folder here.
 ROOTS_COLLAPSE = "ROOTS_COLLAPSE"
+#: Different project ids share only part of their root sets.
+ROOT_SET_AMBIGUOUS = "ROOT_SET_AMBIGUOUS"
 #: This machine was told not to carry the project (`path_places`).
 SKIPPED_HERE = "SKIPPED_HERE"
 #: The project was carried with a root naming nothing here; it now follows a place.
@@ -1162,9 +1164,15 @@ def _merge_one(
     candidates = sorted(found)
     if len(candidates) == 1:
         local_id = candidates[0]
+        local_roots = project_root_paths(schema_id, projects[local_id])
+        if not carried_as_is and {root_key(root) for root in local_roots} != wanted:
+            # One shared folder does not establish that two multi-root projects
+            # are the same. Keep both the local project and bindings untouched.
+            return ProjectMergeItem(peer.machine, peer_id, MergeKind.AMBIGUOUS, None, name, roots,
+                                    (ROOT_SET_AMBIGUOUS,))
         return ProjectMergeItem(
             peer.machine, peer_id, MergeKind.MATCHED, local_id, name,
-            project_root_paths(schema_id, projects[local_id]),
+            local_roots,
         )
     if len(candidates) > 1:
         return ProjectMergeItem(peer.machine, peer_id, MergeKind.AMBIGUOUS, None, name, roots,

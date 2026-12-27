@@ -58,6 +58,20 @@ def directory(*chats: ChatEntry, projects: dict[str, str] | None = None) -> Chat
 
 
 class ScopeExpansionTests(unittest.TestCase):
+    def test_duplicate_project_names_do_not_choose_one_project(self) -> None:
+        scope = build_session_scope(
+            directory(chat("a", "p1"), chat("b", "p2"), projects={"p1": "Orion", "p2": "orion"}),
+            projects=("ORION",),
+        )
+        self.assertEqual(scope.projects, ())
+        self.assertEqual(scope.unresolved_projects, ("ORION",))
+        self.assertEqual(scope.session_hashes, ())
+
+    def test_ambiguous_chat_prefix_does_not_select_multiple_chats(self) -> None:
+        scope = build_session_scope(directory(chat("abc1", None), chat("abc2", None)), chats=("abc",))
+        self.assertEqual(scope.unresolved_chats, ("abc",))
+        self.assertEqual(scope.session_hashes, ())
+
     def test_a_project_brings_every_chat_in_it(self) -> None:
         scope = build_session_scope(
             directory(

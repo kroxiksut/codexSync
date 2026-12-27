@@ -591,6 +591,48 @@ class TransferItem:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceCoverage:
+    """Local branch comparisons at planning time, before scope or direction."""
+
+    observed_at_utc: str
+    volatile: bool
+    identical: int = 0
+    local_only: int = 0
+    local_ahead: int = 0
+    mirror_ahead: int = 0
+    diverged: int = 0
+    unknown: int = 0
+    local_unidentified: bool = False
+
+
+def source_coverage(plan: TransferPlan) -> SourceCoverage:
+    """Describe local history versus the mirror, including held-back branches.
+
+    Counts are branches, including pages, rather than distinct chats. This says
+    nothing about a different machine's current local state.
+    """
+    counts = dict(identical=0, local_only=0, local_ahead=0, mirror_ahead=0, diverged=0, unknown=0)
+    for item in plan.items:
+        if not item.local_sha256:
+            continue
+        if item.relation in {BranchRelation.INVALID, BranchRelation.MISSING_BASE}:
+            category = "unknown"
+        elif not item.remote_sha256:
+            category = "local_only" if item.relation is BranchRelation.FAST_FORWARD_REMOTE else "unknown"
+        else:
+            category = {
+                BranchRelation.IDENTICAL: "identical",
+                BranchRelation.FAST_FORWARD_REMOTE: "local_ahead",
+                BranchRelation.FAST_FORWARD_LOCAL: "mirror_ahead",
+                BranchRelation.DIVERGED: "diverged",
+                BranchRelation.DIVERGED_NO_COMMON_RECORDS: "diverged",
+            }.get(item.relation, "unknown")
+        counts[category] += 1
+    return SourceCoverage(plan.created_at_utc, plan.volatile, **counts,
+                          local_unidentified="LOCAL_BRANCH_WITHOUT_ID" in plan.codes)
+
+
+@dataclass(frozen=True, slots=True)
 class TransferPlan:
     version: int
     plan_id: str

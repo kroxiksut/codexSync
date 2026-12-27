@@ -67,6 +67,7 @@ class SessionsModel(Model):
         self.scope_projects: tuple[str, ...] = ()
         self.scope_chats: tuple[str, ...] = ()
         self.scope: Outcome | None = None
+        self.scope_preview = False
         self.scope_busy = False
         #: Whether the stored set has been read back into this model yet.
         self.scope_loaded = False
@@ -77,6 +78,9 @@ class SessionsModel(Model):
         #: The chat directory the tree of projects is drawn from.
         self.directory: Outcome | None = None
         self.directory_busy = False
+        self.scope_directory: Outcome | None = None
+        self.scope_directory_busy = False
+        self.scope_directory_pair: tuple[str, str] | None = None
         #: A rule chosen on this page for every conflict of the next scans of
         #: this pair, instead of `[conflict] policy`. ``None`` follows the config.
         self.rule: str | None = None
@@ -96,7 +100,10 @@ class SessionsModel(Model):
         self.scan_pair = None
         self.action_result = None
         self.scope = None
+        self.scope_preview = False
         self.directory = None
+        self.scope_directory = None
+        self.scope_directory_pair = None
         self.scope_loaded = False
         self.scope_pair = None
 
@@ -309,9 +316,13 @@ class SessionsScreen(Screen):
         inner.addWidget(self.scope_summary)
         self.scope_take = button(self.t("sessions.scope.take"), primary=True)
         self.scope_take.clicked.connect(self.take_working_set)
+        self.scope_preview = button(self.t("sessions.scope.preview"))
+        self.scope_preview.clicked.connect(self.preview_working_set)
         self.scope_clear = button(self.t("sessions.scope.clear"))
         self.scope_clear.clicked.connect(self.clear_working_set)
-        inner.addLayout(row(self.scope_take, self.scope_clear))
+        self.scope_catalog_button = button(self.t("sessions.scope.load_catalog"))
+        self.scope_catalog_button.clicked.connect(self.load_scope_catalog)
+        inner.addLayout(row(self.scope_catalog_button, self.scope_preview, self.scope_take, self.scope_clear))
         return frame
 
     def activated(self) -> None:
@@ -338,6 +349,7 @@ class SessionsScreen(Screen):
         source, target = self._pair()
         model.scope_pair = (source, target)
         model.scope = None
+        model.scope_preview = False
         model.scope_projects = ()
         model.scope_chats = ()
         if source and target:
@@ -372,6 +384,9 @@ class SessionsScreen(Screen):
         """Another pair of machines was chosen: show the set stored for it."""
         pair = self._pair()
         self.model.pair = pair
+        if self.model.scope_directory_pair != pair:
+            self.model.scope_directory = None
+            self.model.scope_directory_pair = None
         if self.model.scan_pair is not None and self.model.scan_pair != pair:
             # The table, Apply and a recorded choice were about the other pair;
             # kept, a choice would go into that pair's file under this one's
@@ -404,6 +419,23 @@ class SessionsScreen(Screen):
             apply, progress=True, kind="chat_list",
         )
 
+    def load_scope_catalog(self) -> None:
+        """Read the selected pair's local, mirrored and published projects."""
+        pair = self._pair()
+        if self.model.scope_directory_busy or not all(pair):
+            return
+        self.model.scope_directory_busy = True
+
+        def apply(model: SessionsModel, outcome: Outcome) -> None:
+            model.scope_directory_busy = False
+            if self._pair() == pair:
+                model.scope_directory = outcome
+                model.scope_directory_pair = pair
+
+        self.read(lambda progress=None: self.host.controller.working_directory(
+            source_machine=pair[0], target_machine=pair[1], progress=progress,
+        ), apply, progress=True)
+
     def _scope_changed(self, item, column: int) -> None:
         if column != 0 or getattr(self, "_filling_scope", False):
             return
@@ -422,10 +454,31 @@ class SessionsScreen(Screen):
         chosen.extend(project for project in self.model.scope_projects if project not in shown)
         self.model.scope_projects = tuple(chosen)
         self.model.scope = None
+        self.model.scope_preview = False
         # The tree already shows this choice; redrawing it would only lose
         # the scroll position.
         self._scope_drawn = self._scope_key()
         self._render_scope()
+
+    def preview_working_set(self) -> None:
+        """Count the current selection without storing it."""
+        model = self.model
+        pair = self._pair()
+        if model.scope_busy or not all(pair) or model.scope_pair != pair:
+            return
+        projects, chats = model.scope_projects, model.scope_chats
+        model.scope_busy = True
+        self.render()
+
+        def apply(model: SessionsModel, outcome: Outcome) -> None:
+            model.scope_busy = False
+            if self._pair() == pair and (model.scope_projects, model.scope_chats) == (projects, chats):
+                model.scope = outcome
+                model.scope_preview = True
+
+        self.read(lambda progress=None: self.host.controller.preview_working_set(
+            projects=projects, chats=chats, source_machine=pair[0], target_machine=pair[1], progress=progress,
+        ), apply, progress=True)
 
     def take_working_set(self) -> None:
         """Expand the chosen projects and remember the set for this pair.
@@ -452,6 +505,7 @@ class SessionsScreen(Screen):
         def apply(model: SessionsModel, outcome: Outcome) -> None:
             model.scope_busy = False
             model.scope = outcome
+            model.scope_preview = False
 
         self.host.run(
             self.page,
@@ -478,6 +532,7 @@ class SessionsScreen(Screen):
             # chosen now, so a failure must leave *its* set on screen.
             self.load_working_set()
         model.scope = None
+        model.scope_preview = False
         model.scope_busy = True
         self.render()
         controller = self.host.controller
@@ -504,7 +559,7 @@ class SessionsScreen(Screen):
 
     def _scope_key(self) -> tuple:
         """What the scope tree is drawn from; it is redrawn only when this changes."""
-        return (self.model.directory, self.model.scope_projects)
+        return (self.model.scope_directory or self.model.directory, self.model.scope_projects)
 
     def _fill_scope_tree(self) -> None:
         # A scan redraws the page on every progress report; rebuilding a tree
@@ -516,7 +571,7 @@ class SessionsScreen(Screen):
         if drawn is not None and drawn[0] is key[0] and drawn[1] == key[1]:
             return
         self._scope_drawn = key
-        outcome = self.model.directory
+        outcome = self.model.scope_directory or self.model.directory
         if outcome is None or not outcome.ok:
             self.scope_tree.clear()
             return
@@ -545,9 +600,14 @@ class SessionsScreen(Screen):
 
     def _render_scope(self) -> None:
         model = self.model
+        self.scope_catalog_button.setEnabled(all(self._pair()) and not model.scope_directory_busy)
+        self.scope_preview.setEnabled(bool(model.scope_projects or model.scope_chats) and not model.scope_busy
+                                      and all(self._pair()) and model.scope_pair == self._pair())
         self.scope_take.setEnabled(bool(model.scope_projects or model.scope_chats) and not model.scope_busy)
         self.scope_clear.setEnabled(bool(model.scope_projects or model.scope_chats) and not model.scope_busy)
-        if model.scope_busy:
+        if model.scope_directory is not None and not model.scope_directory.ok:
+            text = self.failure_text(model.scope_directory)
+        elif model.scope_directory_busy or model.scope_busy:
             text = self.t("sessions.scope.counting")
         elif model.scope is not None and model.scope.ok and model.scope.value is not None:
             scope = model.scope.value
@@ -555,7 +615,7 @@ class SessionsScreen(Screen):
                 self.p("sessions.scope.count", scope.chat_count),
                 self.t("sessions.scope.size", size=human_size(scope.total_bytes)),
                 self.t(
-                    "sessions.scope.saved",
+                    "sessions.scope.previewed" if model.scope_preview else "sessions.scope.saved",
                     source=model.source or "?", target=model.target or "?",
                 ),
                 # The limit is stated, never silently skipped: a chat this
