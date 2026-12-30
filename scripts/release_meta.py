@@ -36,10 +36,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _TAG = re.compile(
     r"^v?(?P<release>\d+(?:\.\d+)*)"
-    r"(?:[-_.]?(?P<label>a|alpha|b|beta|rc|c|pre|preview)[-_.]?(?P<number>\d*))?$",
+    r"(?:[-_.]?(?P<label>a|alpha|b|beta|rc|c|pre|preview|dev)[-_.]?(?P<number>\d*))?$",
     re.IGNORECASE,
 )
-_LABELS = {"a": "a", "alpha": "a", "b": "b", "beta": "b", "rc": "rc", "c": "rc", "pre": "rc", "preview": "rc"}
+_LABELS = {"a": "a", "alpha": "a", "b": "b", "beta": "b", "rc": "rc", "c": "rc", "pre": "rc", "preview": "rc", "dev": ".dev"}
 _HEADING = re.compile(r"^## \[(?P<version>[^\]]+)\](?: - (?P<date>.+))?$", re.MULTILINE)
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ALERT = re.compile(r"^> \[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$", re.MULTILINE)
@@ -55,12 +55,14 @@ def version_from_tag(tag: str) -> str:
     version = match.group("release")
     label = match.group("label")
     if label:
+        if label.lower() == "dev" and not match.group("number"):
+            raise ValueError(f"Development tag {tag!r} needs a build number")
         version += _LABELS[label.lower()] + (match.group("number") or "0")
     return version
 
 
 def is_prerelease(version: str) -> bool:
-    return re.search(r"(a|b|rc)\d+$", version) is not None
+    return re.search(r"(a|b|rc|\.dev)\d+$", version) is not None
 
 
 def declared_version(root: Path = REPO_ROOT) -> str:
@@ -89,6 +91,8 @@ def check(tag: str, root: Path = REPO_ROOT) -> list[str]:
         version = version_from_tag(tag)
     except ValueError as error:
         return [str(error)]
+    if ".dev" in version:
+        return ["Development builds cannot be published by the release workflow"]
     declared = declared_version(root)
     if version != declared:
         problems.append(f"Tag {tag} means version {version}, but pyproject.toml declares {declared}")

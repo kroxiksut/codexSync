@@ -49,10 +49,11 @@ class VersionTests(unittest.TestCase):
         self.assertEqual(npm.npm_version("0.2.0a2"), "0.2.0-alpha.2")
         self.assertEqual(npm.npm_version("0.2.0b1"), "0.2.0-beta.1")
         self.assertEqual(npm.npm_version("0.2.0rc3"), "0.2.0-rc.3")
+        self.assertEqual(npm.npm_version("0.2.0.dev2026123001"), "0.2.0-dev.2026123001")
         self.assertEqual(npm.npm_version("0.2.0"), "0.2.0")
 
     def test_a_version_npm_cannot_order_is_refused_not_guessed(self) -> None:
-        for odd in ("0.2", "0.2.0.dev1", "0.2.0.post1", "0.2.0+local", "v0.2.0", "0.2.0a"):
+        for odd in ("0.2", "0.2.0.dev", "0.2.0.post1", "0.2.0+local", "v0.2.0", "0.2.0a"):
             with self.subTest(version=odd), self.assertRaises(ValueError):
                 npm.npm_version(odd)
 

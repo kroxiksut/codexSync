@@ -47,6 +47,8 @@ from pathlib import Path
 import re
 from typing import Any, Mapping
 
+from codexsync.version import display_version
+
 DISTRIBUTION = "codexsync"
 LOCALE_DIR = Path(__file__).resolve().parent.parent / "src" / "codexsync" / "gui" / "locale"
 
@@ -161,7 +163,8 @@ def version_fields(
         raise ValueError(f"Unknown build kind {kind!r}; expected one of {sorted(KINDS)}")
     spec = KINDS[kind]
     meta = _package_metadata(DISTRIBUTION) if meta is None else meta
-    version = str(meta["Version"])
+    package_version = str(meta["Version"])
+    version = display_version(package_version)
     build_year = _dt.date.today().year if year is None else year
     years = str(FIRST_YEAR) if build_year <= FIRST_YEAR else f"{FIRST_YEAR}-{build_year}"
     author = _author(meta)
@@ -184,7 +187,7 @@ def version_fields(
     }
     return {
         "numeric": numeric_version(version),
-        "flags": PRERELEASE_FLAG if is_prerelease(version) else 0,
+        "flags": PRERELEASE_FLAG if is_prerelease(package_version) else 0,
         "version": version,
         "tables": tables,
         "translations": [(LANGUAGE_IDS[language], UNICODE_CODEPAGE) for language in LANGUAGE_IDS],

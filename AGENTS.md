@@ -7,6 +7,12 @@ they already sync (Dropbox, OneDrive, Yandex.Disk, Syncthing...): settings,
 chats, chat names and the project list, with backups, recovery and a window on
 top of the command line. Version line: 0.2 (`0.2.0`).
 
+Before preparing a new development build for a commit, stamp its version with
+`python scripts/stamp_version.py`. The current build is already stamped.
+The command increments the daily number on repeated stamps and never commits.
+Keep the stamp with the changes it identifies. Release versions follow
+`docs/dev/PUBLISHING.md`.
+
 Binding rules are in `AI_RULES.md`; decisions with their reasons in
 `docs/dev/DECISIONS.md` (`D-001`...`D-038`); architecture in `CLAUDE.md`. When
 this file disagrees with them, they win.

@@ -33,6 +33,13 @@ def _root(version: str, changelog: str) -> tempfile.TemporaryDirectory[str]:
 
 
 class TagTests(unittest.TestCase):
+    def test_a_development_tag_can_be_compared_but_never_published(self) -> None:
+        self.assertEqual(meta.version_from_tag("v0.2.0-dev.2026123001"), "0.2.0.dev2026123001")
+        self.assertTrue(meta.is_prerelease("0.2.0.dev2026123001"))
+        with _root("0.2.0.dev2026123001", "## [0.2.0.dev2026123001] - 2026-12-30\n") as folder:
+            self.assertTrue(any("cannot be published" in problem for problem in
+                                meta.check("v0.2.0-dev.2026123001", Path(folder))))
+
     def test_the_readable_tag_is_the_pep_440_version(self) -> None:
         self.assertEqual(meta.version_from_tag("v0.2.0-alpha.1"), "0.2.0a1")
         self.assertEqual(meta.version_from_tag("v0.2.0-beta.2"), "0.2.0b2")

@@ -65,9 +65,9 @@ PLATFORMS = {
     "linux-arm64": {"os": "linux", "cpu": "arm64", "asset": "linux-arm64"},
 }
 
-_PEP440 = re.compile(r"^(?P<base>\d+\.\d+\.\d+)(?:(?P<kind>a|b|rc)(?P<num>\d+))?$")
-_KINDS = {"a": "alpha", "b": "beta", "rc": "rc"}
-_SEMVER = re.compile(r"^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$")
+_PEP440 = re.compile(r"^(?P<base>\d+\.\d+\.\d+)(?:(?P<kind>a|b|rc|\.dev)(?P<num>\d+))?$")
+_KINDS = {"a": "alpha", "b": "beta", "rc": "rc", ".dev": "dev"}
+_SEMVER = re.compile(r"^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc|dev)\.\d+)?$")
 
 
 def _release_meta():

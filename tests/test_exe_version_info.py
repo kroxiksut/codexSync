@@ -66,6 +66,12 @@ class NumericVersionTests(unittest.TestCase):
 
 
 class VersionFieldsTests(unittest.TestCase):
+    def test_development_resource_uses_the_same_display_version_as_the_cli(self) -> None:
+        fields = evi.version_fields("window", meta=_meta("0.2.0.dev2026123001"), year=2026)
+        self.assertEqual(fields["version"], "0.2.0-dev-301226-1")
+        self.assertEqual(fields["tables"]["en"]["ProductVersion"], fields["version"])
+        self.assertEqual(fields["flags"], evi.PRERELEASE_FLAG)
+
     def test_every_field_comes_from_the_metadata(self) -> None:
         fields = evi.version_fields("window", meta=_meta("1.4.2"), year=2026)
         self.assertEqual(fields["numeric"], (1, 4, 2, 0))

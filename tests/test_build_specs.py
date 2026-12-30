@@ -16,7 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 import unittest
 
-from codexsync.version import PRODUCER_VERSION, __version__
+from codexsync.version import PRODUCER_VERSION, __version__, display_version
 
 SPECS = ("codexsync.spec", "codexsync-gui.spec")
 FALLBACK = "0.0.0+unknown"
@@ -62,7 +62,7 @@ class VersionTests(unittest.TestCase):
             for line in text.splitlines()
             if line.startswith("version")
         )
-        self.assertEqual(__version__, declared)
+        self.assertEqual(__version__, display_version(declared))
 
 
 

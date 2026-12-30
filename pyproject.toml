@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codexsync"
-version = "0.2.0a2"
+version = "0.2.0.dev2026123001"
 description = "Local-first GUI and CLI for safe Codex sync between personal machines"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -70,3 +70,6 @@ codexsync = ["config.example.toml", "desktop/*", "gui/locale/*.json", "gui/resou
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
