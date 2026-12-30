@@ -58,6 +58,13 @@ class BackupManager:
         """
         return self._snapshot_path.name
 
+    @property
+    def last_verified_sha256(self) -> str:
+        """The raw-byte digest of the most recently verified backup entry."""
+        if not self._manifest_entries:
+            raise FailSafeError("No verified backup entry exists")
+        return str(self._manifest_entries[-1]["sha256"])
+
     def backup_file(self, file_path: Path, relative_path: str, *, side: str | None = None) -> Path | None:
         """
         Backups existing destination file before overwrite.

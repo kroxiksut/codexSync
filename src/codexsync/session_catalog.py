@@ -47,7 +47,7 @@ SCAN_WORKERS = max(1, min(4, os.cpu_count() or 1))
 # dominant work and holds the GIL.  A bounded process pool then keeps the exact
 # full-byte scan while allowing independent branches to use separate cores.
 PROCESS_SCAN_MIN_BYTES = 128 * 1024 * 1024
-_PARSE_CACHE_ABI = 1
+_PARSE_CACHE_ABI = 2  # Re-read malformed history_base values previously treated as absent.
 _PARSE_CACHE_LIMIT = 16_384
 _PARSE_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _PARSE_FIELDS = (
@@ -871,8 +871,10 @@ def _history_page(payload: dict, session_id: str | None) -> tuple[str | None, st
     base = payload.get("history_base")
     if base is None or session_id is None:
         return None, None
-    if not isinstance(base, dict) or base.get("thread_id") != session_id:
-        return None, (UNREADABLE_HISTORY_BASE if isinstance(base, dict) and base.get("thread_id") is None else None)
+    if not isinstance(base, dict) or not isinstance(base.get("thread_id"), str) or not base["thread_id"]:
+        return None, UNREADABLE_HISTORY_BASE
+    if base["thread_id"] != session_id:
+        return None, None
     start = base.get("end_ordinal_exclusive")
     if not isinstance(start, int) or isinstance(start, bool) or start < 0:
         return None, UNREADABLE_HISTORY_BASE

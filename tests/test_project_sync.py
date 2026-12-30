@@ -512,6 +512,23 @@ class ProjectRootRuleTests(unittest.TestCase):
 class TwoMachineTests(_Workspace):
     """The scenario from 2026-10-01: desktop's projects must show on the laptop."""
 
+    def test_places_reports_projects_that_map_to_the_same_folder_as_ambiguous(self) -> None:
+        from unittest import mock
+
+        desktop, desktop_codex = self.machine("desktop")
+        laptop, laptop_codex = self.machine("laptop")
+        first, second, target = self.root / "first", self.root / "second", self.root / "target"
+        target.mkdir()
+        self.codex_state(desktop_codex, _state([
+            _project("first", "First", str(first)), _project("second", "Second", str(second)),
+        ]))
+        self.codex_state(laptop_codex, _state([]))
+        run_handoff(desktop)
+        with mock.patch("codexsync.app._root_mapper", return_value=lambda peer, root: str(target)):
+            report = project_places(laptop)
+        self.assertEqual({item.project_id: item.status for item in report.projects},
+                         {"first": PlaceStatus.AMBIGUOUS, "second": PlaceStatus.AMBIGUOUS})
+
     def codex_state(self, local: Path, state: dict) -> Path:
         path = local / ".codex-global-state.json"
         path.write_bytes(_bytes(state))
@@ -769,6 +786,8 @@ class RemovedProjectTests(_Workspace):
         decide_project_removal(laptop, "Beta", everywhere=True)
         self.assertEqual(project_removals(laptop).waiting, ())
 
+        # The decision changed a publication. Announce its new bytes in a handoff.
+        run_handoff(laptop)
         result = run_handoff(desktop)
         state = self.read_state(desktop_codex)
         self.assertEqual(set(state["local-projects"]), {"a"})

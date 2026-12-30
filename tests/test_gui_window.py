@@ -2691,6 +2691,24 @@ class SharedJobsTests(_WindowTestCase):
             runner.finish(token)
         return window, controller, runner
 
+    def test_working_set_cannot_change_while_it_is_being_saved(self) -> None:
+        from PySide6.QtCore import Qt
+
+        window, _controller, runner = self._window()
+        window.go_to("sessions")
+        screen = window.screen("sessions")
+        screen.load_projects()
+        runner.finish(len(runner.pending))
+        screen.scope_tree.topLevelItem(0).setCheckState(0, Qt.Checked)
+        screen.take_working_set()
+        token = len(runner.pending)
+        self.assertFalse(screen.scope_tree.isEnabled())
+        self.assertFalse(screen.source.isEnabled())
+        self.assertFalse(screen.target.isEnabled())
+        runner.finish(token)
+        self.assertTrue(screen.scope_tree.isEnabled())
+        self.assertTrue(screen.source.isEnabled())
+
     def test_a_dry_run_from_overview_is_the_sync_pages_dry_run(self) -> None:
         window, controller, runner = self._window()
         window.go_to("overview")
@@ -3286,6 +3304,41 @@ class ProjectSelectionTests(_WindowTestCase):
 
 
 class WorkingSetTests(_WindowTestCase):
+    def test_saving_a_new_working_set_invalidates_the_previous_scan(self) -> None:
+        _window, screen, _controller = self._screen()
+        screen.scan()
+        self.assertIsNotNone(screen.model.scan)
+        self._check(screen, self._tree_names(screen)[0])
+        screen.take_working_set()
+        self.assertIsNone(screen.model.scan)
+        self.assertFalse(screen.apply_button.isEnabled())
+
+    def test_individual_chat_selection_survives_selecting_and_clearing_its_project(self) -> None:
+        from PySide6.QtCore import Qt
+
+        _window, screen, _controller = self._screen()
+        project = screen.scope_tree.topLevelItem(0)
+        screen._expand_scope_group(project)
+        chat = project.child(0)
+        chat.setCheckState(0, Qt.Checked)
+        self.assertEqual(screen.model.scope_chats, ("aaaa-1",))
+        self.assertEqual(screen.model.scope_projects, ())
+        project.setCheckState(0, Qt.Checked)
+        self.assertFalse(chat.flags() & Qt.ItemIsEnabled)
+        project.setCheckState(0, Qt.Unchecked)
+        self.assertTrue(chat.flags() & Qt.ItemIsEnabled)
+        self.assertEqual(chat.checkState(0), Qt.Checked)
+        self.assertEqual(screen.model.scope_chats, ("aaaa-1",))
+
+    def test_unassigned_chats_can_be_chosen_individually(self) -> None:
+        from PySide6.QtCore import Qt
+
+        _window, screen, _controller = self._screen()
+        group = screen.scope_tree.topLevelItem(screen.scope_tree.topLevelItemCount() - 1)
+        screen._expand_scope_group(group)
+        group.child(0).setCheckState(0, Qt.Checked)
+        self.assertEqual(screen.model.scope_chats, ("cccc-3",))
+
     def test_preview_counts_without_saving_the_working_set(self) -> None:
         window, screen, controller = self._screen()
         self._check(screen, self._tree_names(screen)[0])
@@ -3295,6 +3348,26 @@ class WorkingSetTests(_WindowTestCase):
         self.assertIn(window.catalog.plural("sessions.scope.count", 12), screen.scope_summary.text())
         self.assertNotIn(window.catalog.text("sessions.scope.saved", source=screen.model.source,
                                              target=screen.model.target), screen.scope_summary.text())
+
+    def test_everything_can_be_previewed_without_saving(self) -> None:
+        window, screen, controller = self._screen()
+        self.assertTrue(screen.scope_preview.isEnabled())
+        screen.preview_working_set()
+        self.assertTrue(any(call[0] == "preview_working_set" and call[1:3] == ((), ()) for call in controller.calls))
+        self.assertFalse(any(call[0] == "save_working_set" for call in controller.calls))
+        self.assertIn(window.catalog.plural("sessions.scope.count", 12), screen.scope_summary.text())
+        self.assertIn(window.catalog.text("sessions.scope.all"), screen.scope_summary.text())
+
+    def test_working_set_actions_fit_in_two_rows(self) -> None:
+        _window, screen, _controller = self._screen()
+        from PySide6.QtWidgets import QGridLayout
+
+        layout = screen.scope_actions
+        self.assertIsInstance(layout, QGridLayout)
+        self.assertEqual(layout.rowCount(), 2)
+        self.assertEqual(layout.columnCount(), 2)
+        self.assertIs(layout.itemAtPosition(0, 0).widget(), screen.scope_catalog_button)
+        self.assertIs(layout.itemAtPosition(1, 1).widget(), screen.scope_clear)
 
     def test_working_catalog_can_show_a_project_missing_from_local_directory(self) -> None:
         controller = FakeController()
@@ -3752,6 +3825,64 @@ class ProgressTests(_WindowTestCase):
                             model=window.model("chats"), cancellable=True)
         window.jobs().report("t", "sessions", 1, 0)
         self.assertIn(window.catalog.text("progress.estimating"), window.progress_text("chats"))
+
+
+class FirstRunGuidanceTests(_WindowTestCase):
+    def test_catalogue_path_warnings_do_not_claim_codex_ui_visibility(self) -> None:
+        from types import SimpleNamespace
+        from codexsync.gui.screens.sync import full_sync_notes
+
+        window, _ = self.make()
+        result = _full_sync_result()
+        result.visibility = SimpleNamespace(status="AVAILABLE", chats=8, unlisted=1, elsewhere=2,
+                                            older_pages=2, unknown_paths=3, unresolved_files=4)
+        result.steps_not_done = ("visibility",)
+        notes = "\n".join(full_sync_notes(window.screen("sync"), result))
+        self.assertIn(window.catalog.plural("check.detail.session_visibility.hidden", 8,
+                                            unlisted=1, elsewhere=2), notes)
+        for key, count in (("older_page", 2), ("unknown_path", 3), ("unresolved", 4)):
+            self.assertIn(window.catalog.plural(f"check.detail.session_visibility.{key}", count), notes)
+        self.assertIn(window.catalog.text("sync.note.not_done.visibility"), notes)
+        self.assertIn(window.catalog.text("sync.note.visibility_limited"), notes)
+
+    def test_waiting_and_failed_project_file_steps_are_reported_with_actions(self) -> None:
+        window, controller = self.make()
+        result = _full_sync_result()
+        result.projects_waiting = 2
+        result.chat_names_waiting = 3
+        result.steps_not_done = ("project_files",)
+        controller.outcomes["handoff_now"] = Outcome(value=result)
+        window.go_to("sync")
+        screen = window.screen("sync")
+        screen.start_run(dry_run=False)
+        self.assertIn(window.catalog.plural("sync.note.projects_waiting", 2), screen.result.text())
+        self.assertIn(window.catalog.plural("sync.note.names_waiting", 3), screen.result.text())
+        self.assertIn(window.catalog.text("sync.note.not_done.project_files"), screen.result.text())
+        self.assertTrue(screen.links.removals.isVisibleTo(window))
+        self.assertTrue(screen.links.codex.isVisibleTo(window))
+        self.assertTrue(screen.links.files.isVisibleTo(window))
+
+    def test_setup_steps_open_the_relevant_controls_after_config_exists(self) -> None:
+        window, _ = self.make()
+        screen = window.screen("first_run")
+        for control, destination in (
+            (screen.setup_mappings, ("settings", "mappings")),
+            (screen.setup_places, ("projects", "places")),
+            (screen.setup_visibility, ("projects", "visibility")),
+            (screen.setup_scope, ("sessions", "scope")),
+        ):
+            self.assertTrue(control.isEnabled())
+            with mock.patch.object(window, "go_to") as navigate:
+                control.click()
+            navigate.assert_called_once_with(*destination)
+
+    def test_setup_steps_are_unavailable_before_creating_a_config(self) -> None:
+        controller = FakeController()
+        controller.config_exists = lambda: False
+        window, _ = self.make(controller=controller)
+        screen = window.screen("first_run")
+        for control in (screen.setup_mappings, screen.setup_places, screen.setup_visibility, screen.setup_scope):
+            self.assertFalse(control.isEnabled())
 
 
 class ConfigScreensTests(_WindowTestCase):

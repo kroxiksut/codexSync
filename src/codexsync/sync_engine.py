@@ -190,6 +190,7 @@ class SyncEngine:
         cancellation: CancellationToken | None = None,
         verify_destination_after_replace: bool = True,
         private_staging_dirs: tuple[Path, ...] = (),
+        record_applied: bool = False,
     ) -> None:
         self._backup_manager = backup_manager
         self._temp_dir = temp_dir
@@ -219,6 +220,7 @@ class SyncEngine:
         self._private_staging_dirs = private_staging_dirs if os.name == "posix" and scheduler is not None else ()
         self._destination_chains: dict[Path, _DirectoryChain] = {}
         self.applied_files: list[AppliedFile] = []
+        self._record_applied = record_applied or cancellation is not None or bool(self._private_staging_dirs)
         self._event_phase = "stage_chats"
         self._event_done = 0
         self._event_total: int | None = None
@@ -404,6 +406,7 @@ class SyncEngine:
             # (CS-493): a cloud client delivering another machine's edit after
             # the backup phase had that edit overwritten, kept nowhere.
             backed_up: dict[int, _Identity] = {}
+            backup_hashes: dict[int, str] = {}
             self.failure_item = {}
             self._begin_event_phase("backup_chats", total)
             for index, (action, _) in enumerate(staged, start=1):
@@ -425,6 +428,7 @@ class SyncEngine:
                     if backup_path is None:
                         raise FailSafeError("Failed to create required backup before mutation")
                     backed_up[id(action)] = _same_while_backed_up(action.dst, action.relative_path, before)
+                    backup_hashes[id(action)] = self._backup_manager.last_verified_sha256
                 identity = backed_up.get(id(action))
                 self._count_event(index, "pending", action, identity[2] if identity else None)
             deleted_as: dict[int, _Identity] = {}
@@ -447,6 +451,7 @@ class SyncEngine:
                         f"Cannot delete {deletion.relative_path}: it could not be backed up"
                     )
                 deleted_as[id(deletion)] = _same_while_backed_up(deletion.path, deletion.relative_path, before)
+                backup_hashes[id(deletion)] = self._backup_manager.last_verified_sha256
                 LOG.warning("backup before delete %s -> %s", deletion.path, backup_path)
                 self._count_event(len(actions) + index, "pending", deletion, before[2] if before else None)
 
@@ -497,6 +502,7 @@ class SyncEngine:
                         )
                     else:
                         _require_destination_streams(action.dst, expected)
+                        _require_backed_up_content(action.dst, expected, backup_hashes[id(action)], action.relative_path)
 
                 if self._scheduler is None:
                     unchanged()
@@ -521,7 +527,7 @@ class SyncEngine:
                         self._event_bytes += sizes.get(id(action), 0)
                     raise
                 finally:
-                    if self._replacement_completed and (self._cancellation is not None or self._private_staging_dirs):
+                    if self._replacement_completed and self._record_applied:
                         result = prepared[id(action)]
                         self.applied_files.append(AppliedFile(
                             action.relative_path, "local" if id(action) in to_local else "cloud",
@@ -549,9 +555,10 @@ class SyncEngine:
                 try:
                     if current is not None:
                         _require_destination_streams(deletion.path, current)
+                        _require_backed_up_content(deletion.path, current, backup_hashes[id(deletion)], deletion.relative_path)
                         self._remove_backed_up(deletion)
                 finally:
-                    if self._replacement_completed and (self._cancellation is not None or self._private_staging_dirs):
+                    if self._replacement_completed and self._record_applied:
                         self.applied_files.append(AppliedFile(deletion.relative_path, deletion.side, True, None, None))
                 self.deleted_count = index
                 self._report(len(actions) + index, total)
@@ -890,10 +897,7 @@ class SyncEngine:
         re-proves before each further attempt that the destination is still
         the file the backup holds.
         """
-        checks = [check for check in (
-            (unchanged, self._before_replace_check, unchanged) if self._scheduler is not None
-            else (self._before_replace_check, unchanged)
-        ) if check is not None]
+        checks = [check for check in (self._before_replace_check, unchanged) if check is not None]
 
         def before_retry() -> None:
             for check in checks:
@@ -1094,6 +1098,11 @@ def _require_planned_destination(
                 matches = _sha256_stream(path, codec) == expected.content_sha256 and _identity(path) == current
             except JSONL_READ_ERRORS:
                 matches = False
+        if matches and expected.raw_sha256 is not None:
+            try:
+                matches = _sha256_file(path) == expected.raw_sha256 and _identity(path) == current
+            except OSError:
+                matches = False
     if not matches:
         raise FailSafeError(
             f"{relative_path} changed after the sync plan was built; "
@@ -1112,6 +1121,19 @@ def _same_while_backed_up(path: Path, relative_path: str, before: _Identity) -> 
             code="STATE_CHANGED_RETRY",
         )
     return after
+
+
+def _require_backed_up_content(path: Path, identity: _Identity, digest: str, relative_path: str) -> None:
+    """A same-size, same-time edit must not be overwritten by the old backup."""
+    try:
+        matches = _sha256_file(path) == digest and _identity(path) == identity
+    except OSError:
+        matches = False
+    if not matches:
+        raise FailSafeError(
+            f"{relative_path} changed after the backup was taken; it was not overwritten; run the sync again",
+            code="STATE_CHANGED_RETRY",
+        )
 
 
 def _sha256_file(path: Path) -> str:

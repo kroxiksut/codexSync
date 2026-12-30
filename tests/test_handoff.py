@@ -27,7 +27,7 @@ from codexsync.app import (
 )
 from codexsync import app as app_module
 from codexsync.config import load_config
-from codexsync.exceptions import ConfigError, ConflictError, SafetyPreconditionError
+from codexsync.exceptions import ConfigError, ConflictError, FailSafeError, SafetyPreconditionError
 from codexsync.handoff import (
     STATE_HANDED_OFF,
     STATE_WORKING,
@@ -248,6 +248,26 @@ class HandoffRecordTests(_Workspace):
 
 
 class DeliveryTests(_Workspace):
+    def test_delivery_recognizes_late_replacement_with_the_same_size_and_timestamp(self) -> None:
+        config, _ = self.machine("laptop")
+        cfg = load_config(config)
+        path = self.write(self.cloud / "skills" / "tool.md", "new")
+        record = HandoffRecord("desktop", STATE_HANDED_OFF, "t", "d1", files=Fingerprinter().files(cfg))
+        self.write(path, "old")
+        stamp = path.stat()
+        clock = _Clock()
+
+        def finish_delivery(seconds):
+            clock.sleep(seconds)
+            self.write(path, "new")
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+        waited = app_module._wait_for_delivery(
+            cfg, [record], Fingerprinter(), wait_seconds=2, poll_seconds=1,
+            monotonic=clock.monotonic, sleep=finish_delivery, on_wait=None,
+        )
+        self.assertEqual(waited, 1)
+
     def test_fresh_delivery_does_not_confirm_a_file_changed_while_hashing(self) -> None:
         from codexsync import handoff as handoff_module
 
@@ -386,6 +406,243 @@ class DeliveryTests(_Workspace):
 
 
 class RunHandoffTests(_Workspace):
+    def test_profile_changed_after_settings_plan_prevents_the_first_replace(self) -> None:
+        config, local = self.machine("desktop")
+        _, other = self.machine("other")
+        self.write(local / "skills" / "tool.md", "old profile")
+        real = app_module.build_context
+
+        def redirect_profile(*args, **kwargs):
+            context = real(*args, **kwargs)
+            self.write(config, config.read_text(encoding="utf-8").replace(local.as_posix(), other.as_posix()))
+            return context
+
+        with mock.patch.object(app_module, "build_context", redirect_profile):
+            with self.assertRaises(SafetyPreconditionError):
+                run_handoff(config)
+        self.assertFalse((self.cloud / "skills" / "tool.md").exists())
+
+    def test_changed_profile_between_phases_cannot_receive_chats_for_the_original_target(self) -> None:
+        config, local = self.machine("desktop")
+        _, other = self.machine("other")
+        chat = "33333333-3333-3333-3333-333333333333"
+        self.session(self.cloud, chat)
+
+        def switch_profile(phase, _done, _total):
+            if phase == "sync_chats":
+                self.write(config, config.read_text(encoding="utf-8").replace(local.as_posix(), other.as_posix()))
+
+        with self.assertRaises(SafetyPreconditionError):
+            run_handoff(config, progress=switch_profile)
+        self.assertFalse((other / "sessions").exists())
+
+    def test_profile_changed_during_planning_cannot_publish_the_other_profiles_files(self) -> None:
+        config, local = self.machine("desktop")
+        _, other = self.machine("other")
+        self.write(other / "skills" / "tool.md", "other profile")
+        real = app_module._full_sync_chat_plan
+
+        def redirect_profile(*args, **kwargs):
+            plan = real(*args, **kwargs)
+            self.write(config, config.read_text(encoding="utf-8").replace(local.as_posix(), other.as_posix()))
+            return plan
+
+        with mock.patch.object(app_module, "_full_sync_chat_plan", redirect_profile):
+            with self.assertRaises(SafetyPreconditionError):
+                run_handoff(config)
+        self.assertFalse((self.cloud / "skills" / "tool.md").exists())
+        self.assertFalse(read_board(self.handoff_root).records)
+
+    def test_a_proven_cloud_deletion_alone_must_replace_the_stale_fingerprint(self) -> None:
+        config, local = self.machine("desktop")
+        config.write_text(config.read_text(encoding="utf-8").replace(
+            "[sync]\n", '[sync]\ndelete_policy = "propagate"\n',
+        ), encoding="utf-8")
+        for name in ("tool", "keep", "also-keep"):
+            self.write(local / "skills" / f"{name}.md", name)
+        first = run_handoff(config)
+        (local / "skills" / "tool.md").unlink()
+        second = run_handoff(config)
+        self.assertFalse((self.cloud / "skills" / "tool.md").exists())
+        self.assertNotEqual(second.record.handoff_id, first.record.handoff_id)
+        self.assertEqual(second.record.files, Fingerprinter().files(load_config(config), strict=True))
+
+    def test_rollback_after_commit_record_failure_preserves_a_later_codex_edit(self) -> None:
+        from codexsync.mutation_journal import JournalState, JournalStore
+        from codexsync.recovery import rollback_operation
+
+        config, local = self.machine("desktop", conflict_policy="prefer_cloud")
+        destination = self.write(local / "skills" / "tool.md", "old")
+        os.utime(destination, (1000, 1000))
+        self.write(self.cloud / "skills" / "tool.md", "received")
+        transition = JournalStore.transition
+
+        def fail_commit(store, journal, state, **kwargs):
+            if state is JournalState.COMMITTED:
+                raise OSError("disk full writing journal")
+            return transition(store, journal, state, **kwargs)
+
+        with mock.patch.object(JournalStore, "transition", fail_commit), self.assertRaises(OSError):
+            run_handoff(config)
+        self.assertEqual(destination.read_text(encoding="utf-8"), "received")
+        store = JournalStore(load_config(config).paths.temp_dir)
+        [journal] = store.non_terminal()
+        self.write(destination, "new private edit")
+        with mock.patch("codexsync.recovery._make_safety_gate", return_value=self.gate):
+            for dry_run in (True, False):
+                with self.assertRaises(app_module.FailSafeError):
+                    rollback_operation(config, journal.operation_id, dry_run=dry_run)
+        self.assertEqual(destination.read_text(encoding="utf-8"), "new private edit")
+        self.assertEqual(store.non_terminal(), [journal])
+
+    def test_power_loss_without_a_receipt_does_not_authorize_rollback_over_new_work(self) -> None:
+        from codexsync.mutation_journal import JournalState, JournalStore
+        from codexsync.recovery import list_journals, rollback_operation
+
+        class PowerLoss(BaseException):
+            pass
+
+        config, local = self.machine("desktop", conflict_policy="prefer_cloud")
+        destination = self.write(local / "skills" / "tool.md", "old")
+        os.utime(destination, (1000, 1000))
+        self.write(self.cloud / "skills" / "tool.md", "received")
+        transition = JournalStore.transition
+
+        def interrupt(store, journal, state, **kwargs):
+            if state is JournalState.COMMITTED:
+                raise PowerLoss()
+            return transition(store, journal, state, **kwargs)
+
+        with mock.patch.object(JournalStore, "transition", interrupt), self.assertRaises(PowerLoss):
+            run_handoff(config)
+        self.assertEqual(destination.read_text(encoding="utf-8"), "received")
+        self.write(destination, "later work")
+        [journal] = list_journals(config)
+        self.assertFalse(journal.can_rollback)
+        with mock.patch("codexsync.recovery._make_safety_gate", return_value=self.gate):
+            with self.assertRaises(app_module.FailSafeError):
+                rollback_operation(config, journal.operation_id, dry_run=False)
+        self.assertEqual(destination.read_text(encoding="utf-8"), "later work")
+
+    def test_restart_after_settings_commit_accepts_only_the_verified_local_replacement(self) -> None:
+        desktop, local = self.machine("desktop")
+        laptop, target = self.machine("laptop", conflict_policy="prefer_local")
+        for root in (local, target):
+            self.write(root / ".codex-global-state.json", '{"local-projects":{}}')
+        self.write(local / "skills" / "tool.md", "sent by desktop")
+        self.write(local / "skills" / "other.md", "another setting")
+        sent = run_handoff(desktop)
+        edit = self.write(target / "skills" / "tool.md", "laptop edit")
+        with mock.patch.object(app_module, "apply_session_transfer", side_effect=RuntimeError("interrupted")):
+            with self.assertRaises(RuntimeError):
+                run_handoff(laptop, wait_seconds=0)
+
+        published = self.cloud / "skills" / "tool.md"
+        self.assertEqual(published.read_text(encoding="utf-8"), "laptop edit")
+        self.assertEqual(read_board(self.handoff_root).pending("laptop"), [sent.record])
+        self.write(edit, "new private edit after restart")
+        self.write(published, "unverified other copy")
+        with self.assertRaises(HandoffNotDelivered):
+            run_handoff(laptop, wait_seconds=0)
+        self.assertEqual(published.read_text(encoding="utf-8"), "unverified other copy")
+        self.write(published, "laptop edit")
+        self.assertTrue(handoff_status(laptop, check_delivery=True).deliveries[0].delivered)
+        self.assertFalse(app_module.preview_full_sync(laptop).waiting_for)
+        retried = run_handoff(laptop, wait_seconds=0)
+        self.assertFalse(retried.deferred)
+        self.assertEqual(retried.record.accepted, {"desktop": sent.record.handoff_id})
+        self.assertEqual(published.read_text(encoding="utf-8"), "new private edit after restart")
+        self.assertEqual(edit.read_text(encoding="utf-8"), "new private edit after restart")
+
+    def test_chat_sent_over_a_delivered_prefix_survives_project_failure_and_retry(self) -> None:
+        desktop, local = self.machine("desktop")
+        laptop, target = self.machine("laptop")
+        for root in (local, target):
+            self.write(root / ".codex-global-state.json", '{"local-projects":{}}')
+        chat = "33333333-3333-3333-3333-333333333333"
+        self.session(local, chat, records=1)
+        sent = run_handoff(desktop)
+        path = self.session(target, chat, records=2)
+        with mock.patch.object(app_module, "sync_projects", side_effect=app_module.ProjectsNotCarried("busy")):
+            partial = run_handoff(laptop, wait_seconds=0)
+        self.assertEqual(partial.deferred, ("desktop",))
+        self.assertEqual(partial.session_actions, 1)
+        self.assertEqual(read_board(self.handoff_root).pending("laptop"), [sent.record])
+        self.session(target, chat, records=3)
+        latest = path.read_bytes()
+        retried = run_handoff(laptop, wait_seconds=0)
+        self.assertFalse(retried.deferred)
+        self.assertEqual(retried.record.accepted, {"desktop": sent.record.handoff_id})
+        self.assertEqual(path.read_bytes(), latest)
+        from codexsync.jsonl_codec import open_jsonl
+
+        [mirror] = list((self.cloud / "sessions").rglob("rollout-*"))
+        with open_jsonl(mirror) as content:
+            self.assertEqual(content.read(), latest)
+
+    def test_owed_marker_failure_stops_before_publishing_an_unannounced_file(self) -> None:
+        desktop, local = self.machine("desktop")
+        self.write(local / "skills" / "tool.md", "new work")
+        marker = app_module._handoff_owed_marker(load_config(desktop), "desktop")
+        marker.mkdir(parents=True)
+        with self.assertRaises(app_module.FailSafeError):
+            run_handoff(desktop)
+        self.assertFalse((self.cloud / "skills" / "tool.md").exists())
+        self.assertFalse(read_board(self.handoff_root).records)
+
+    def test_mirror_changed_after_delivery_is_not_loaded_or_acknowledged(self) -> None:
+        desktop, local = self.machine("desktop")
+        laptop, target = self.machine("laptop")
+        self.write(local / "skills" / "tool.md", "original")
+        sent = run_handoff(desktop)
+        mirror = self.cloud / "skills" / "tool.md"
+        real = app_module._full_sync_chat_plan
+
+        def change_mirror(*args, **kwargs):
+            plan = real(*args, **kwargs)
+            self.write(mirror, "stale")
+            return plan
+
+        with mock.patch.object(app_module, "_full_sync_chat_plan", change_mirror):
+            with self.assertRaises(HandoffNotDelivered):
+                run_handoff(laptop, wait_seconds=0)
+        self.assertFalse((target / "skills" / "tool.md").exists())
+        self.assertEqual(read_board(self.handoff_root).pending("laptop"), [sent.record])
+
+    def test_new_generation_during_settings_planning_stops_before_first_write(self) -> None:
+        desktop, local = self.machine("desktop")
+        laptop, target = self.machine("laptop")
+        self.write(local / "skills" / "tool.md", "original")
+        sent = run_handoff(desktop)
+        real = app_module.build_context
+
+        def publish_again(*args, **kwargs):
+            context = real(*args, **kwargs)
+            record_handoff(self.handoff_root, "desktop", files=sent.record.files, taken=())
+            return context
+
+        with mock.patch.object(app_module, "build_context", publish_again):
+            with self.assertRaises(SafetyPreconditionError):
+                run_handoff(laptop, wait_seconds=0)
+        self.assertFalse((target / "skills" / "tool.md").exists())
+        self.assertIsNone(read_board(self.handoff_root).own("laptop"))
+
+    def test_new_chat_during_settings_planning_stops_before_first_write(self) -> None:
+        desktop, local = self.machine("desktop")
+        self.write(local / "skills" / "tool.md", "original")
+        real = app_module.build_context
+
+        def new_chat(*args, **kwargs):
+            context = real(*args, **kwargs)
+            self.session(local, "22222222-2222-2222-2222-222222222222")
+            return context
+
+        with mock.patch.object(app_module, "build_context", new_chat):
+            with self.assertRaises(SafetyPreconditionError):
+                run_handoff(desktop)
+        self.assertFalse((self.cloud / "skills" / "tool.md").exists())
+        self.assertFalse(read_board(self.handoff_root).records)
+
     def test_three_machine_round_trip_retries_a_partial_step_without_losing_work(self) -> None:
         machines = {name: self.machine(name) for name in ("a", "b", "c")}
         for _, root in machines.values():
@@ -543,13 +800,13 @@ class RunHandoffTests(_Workspace):
         loaded = run_handoff(laptop)
         self.assertEqual(loaded.taken, ("desktop",))
         self.assertEqual((laptop_codex / "skills" / "tool.md").read_text(encoding="utf-8"), "from the desktop")
-        self.assertFalse(loaded.handed_off, "loading hands nothing new off")
+        self.assertTrue(loaded.handed_off, "the laptop published its metadata for the first time")
+        self.assertTrue(loaded.record.publications)
         board = read_board(self.handoff_root)
         self.assertEqual(board.records["laptop"].accepted, {"desktop": sent.record.handoff_id})
         self.assertEqual(board.pending("laptop"), [])
-        self.assertEqual(
-            board.pending("desktop"), [], "a machine that handed nothing off leaves nothing to wait for"
-        )
+        self.assertEqual([item.machine for item in board.pending("desktop")], ["laptop"])
+        self.assertFalse(run_handoff(laptop).handed_off, "unchanged metadata does not make another handoff")
 
     def test_each_half_says_how_many_files_it_has_written(self) -> None:
         # CS-339: "Syncing settings 1 of 1", not a bare phase name, while it writes.
@@ -611,6 +868,24 @@ class RunHandoffTests(_Workspace):
         # manifest may be prepared; no file and no chat is copied.
         copied = [path for path in self.cloud.rglob("*") if path.is_file()]
         self.assertEqual(copied, [], "nothing copied into the cloud folder")
+
+    def test_preview_distinguishes_last_publication_from_a_working_source(self) -> None:
+        desktop, _ = self.machine("desktop")
+        record_handoff(self.handoff_root, "laptop", files={}, taken=(), now=lambda: "2026-12-01T10:00:00Z")
+        mark_working(self.handoff_root, "laptop", now=lambda: "2026-12-16T10:00:00Z")
+        summary = app_module.summarize_full_sync(app_module.preview_full_sync(desktop))
+        snapshot, = summary.source_snapshots
+        self.assertEqual(snapshot.handed_off_at_utc, "2026-12-01T10:00:00Z")
+        self.assertTrue(snapshot.working)
+        self.assertEqual((snapshot.missing, snapshot.differing), (0, 0))
+
+    def test_unreadable_handoff_board_stops_before_writing(self) -> None:
+        desktop, codex = self.machine("desktop")
+        self.write(codex / "skills" / "tool.md", "local")
+        with mock.patch("codexsync.app.read_board", return_value=app_module.Board({}, {"laptop.json": "locked"})):
+            with self.assertRaises(FailSafeError):
+                run_handoff(desktop)
+        self.assertFalse(any(path.is_file() for path in self.cloud.rglob("*")))
         self.assertEqual(read_board(self.handoff_root).records, {}, "no handoff is recorded")
 
     def test_a_preview_while_codex_runs_is_a_picture_and_writes_nothing(self) -> None:
@@ -1105,6 +1380,14 @@ class WatchTests(_Workspace):
         _, notes = self._watch([ProcessState.STOPPED], outcome=result)
         self.assertEqual(notes[-1][0], "notify.loaded_attention")
 
+    def test_watcher_requires_attention_when_catalogue_was_not_checked(self) -> None:
+        result = HandoffResult(
+            "laptop", ("desktop",), 0, 1, False,
+            HandoffRecord("laptop", STATE_HANDED_OFF, "t"),
+        )
+        _, notes = self._watch([ProcessState.STOPPED], outcome=result)
+        self.assertEqual(notes[-1][0], "notify.loaded_attention")
+
     def test_closing_codex_hands_off_and_says_so(self) -> None:
         calls, notes = self._watch([ProcessState.RUNNING, ProcessState.RUNNING, ProcessState.STOPPED])
         self.assertEqual(calls, ["handoff"])
@@ -1147,10 +1430,13 @@ class WatchTests(_Workspace):
 
     def test_an_undelivered_load_is_retried_while_codex_stays_closed(self) -> None:
         from codexsync.handoff import Delivery
+        from codexsync.preflight import SessionVisibility
+        from codexsync.sqlite_audit import PlacementStatus
 
         config, _ = self.machine("laptop")
         outcomes = [HandoffNotDelivered([Delivery("desktop", "d1", 3, 1, 0)])] * 2 + [
-            HandoffResult("laptop", ("desktop",), 0, 0, False, HandoffRecord("laptop", STATE_HANDED_OFF, "t")),
+            HandoffResult("laptop", ("desktop",), 0, 0, False, HandoffRecord("laptop", STATE_HANDED_OFF, "t"),
+                          visibility=SessionVisibility(PlacementStatus.AVAILABLE)),
         ]
         calls: list[int] = []
         notes: list[str] = []

@@ -529,12 +529,15 @@ class ProgressRedrawTests(_JobsCase):
         screen = window.screen("sessions")
         screen.load_projects()
         runner.finish()
+        groups = screen.scope_tree.topLevelItemCount()
+        self.assertEqual(groups, len(_directory().projects) + 1, "projects and chats without a project")
+        self.assertEqual(screen.scope_tree.topLevelItem(groups - 1).text(0), window.catalog.text("chats.no_project"))
         clears = self._count(screen.scope_tree, "clear")
         screen.scan()
         self.assertEqual(len(runner.jobs), 1, "the directory is already there")
         runner.finish(reports=5)
         self.assertEqual(clears[0], 0)
-        self.assertEqual(screen.scope_tree.topLevelItemCount(), len(_directory().projects))
+        self.assertEqual(screen.scope_tree.topLevelItemCount(), groups)
 
 
 class StaleResultTests(_JobsCase):

@@ -640,7 +640,39 @@ def full_sync_notes(screen: Screen, result) -> list[str]:
     """What a full sync left for a person, one sentence each; `ResultLinks` leads there."""
     status = getattr(result, "catalogue_status", None)
     checked = status is not None and getattr(status, "value", status) not in ("NO_CATALOGUE", "UNAVAILABLE")
+    visibility = getattr(result, "visibility", None)
+    if visibility is not None:
+        placement_status = getattr(visibility.status, "value", visibility.status)
+        checked = placement_status == "AVAILABLE"
+    elif hasattr(result, "assessment"):
+        checked = False
     notes = [screen.t("sync.note.visibility_limited" if checked else "sync.note.visibility_unchecked")]
+    assessment = getattr(result, "assessment", None)
+    if assessment is not None:
+        for stage, state in assessment.stages():
+            notes.append(screen.t("sync.assessment.stage", stage=screen.t(f"sync.assessment.{stage}"),
+                                  state=screen.t(f"sync.assessment.{state.value}")))
+        for snapshot in result.source_snapshots:
+            notes.append(screen.t(
+                "dry_run.full.source_snapshot", machine=snapshot.machine,
+                time=snapshot.handed_off_at_utc or screen.t("dry_run.full.source_unknown"),
+                state=screen.t("dry_run.full.source_working") if snapshot.working
+                else screen.t("dry_run.full.source_not_working"),
+            ))
+        if result.unreadable_sources:
+            notes.append(screen.t("dry_run.full.source_unreadable", count=len(result.unreadable_sources)))
+        if result.unannounced_publications:
+            notes.append(screen.t("sync.assessment.unannounced", publications=screen.join(result.unannounced_publications)))
+    if visibility is not None and checked:
+        if visibility.unlisted or visibility.elsewhere:
+            notes.append(screen.p("check.detail.session_visibility.hidden", visibility.chats,
+                                  unlisted=visibility.unlisted, elsewhere=visibility.elsewhere))
+        for field, key in (
+            ("older_pages", "older_page"), ("unknown_paths", "unknown_path"), ("unresolved_files", "unresolved"),
+        ):
+            count = getattr(visibility, field, 0)
+            if count:
+                notes.append(screen.p(f"check.detail.session_visibility.{key}", count))
     if getattr(result, "deferred", ()):
         notes.append(screen.t("sync.note.handoff_deferred", machines=screen.join(result.deferred)))
     # Said every time: a choice nobody saw is still a choice (D-027).
@@ -752,8 +784,12 @@ class ResultLinks:
         self.sessions.setVisible(bool(
             result is not None and result.chats_not_loaded - result.new_chats_kept_in_cloud > 0
         ))
-        self.files.setVisible(bool(result is not None and result.project_files_behind))
-        self.codex.setVisible(bool(result is not None and getattr(result, "chats_codex_does_not_list", 0)))
+        self.files.setVisible(bool(result is not None and (
+            result.project_files_behind or "project_files" in getattr(result, "steps_not_done", ())
+        )))
+        self.codex.setVisible(bool(result is not None and (
+            getattr(result, "chats_codex_does_not_list", 0) or getattr(result, "chat_names_waiting", 0)
+        )))
 
     def open_places(self) -> None:
         """Projects, at the list of other machines' projects, read afresh."""
@@ -825,6 +861,17 @@ def full_preview_text(screen: Screen, summary) -> str:
         ))
         if coverage.local_unidentified:
             parts.append(screen.t("dry_run.full.source_unidentified"))
+    for snapshot in getattr(summary, "source_snapshots", ()):
+        parts.append(screen.t(
+            "dry_run.full.source_snapshot", machine=snapshot.machine,
+            time=snapshot.handed_off_at_utc or screen.t("dry_run.full.source_unknown"),
+            state=screen.t("dry_run.full.source_working") if snapshot.working else screen.t("dry_run.full.source_not_working"),
+        ))
+        parts.append(screen.t("dry_run.full.source_delivery_unknown") if snapshot.missing is None else screen.t(
+            "dry_run.full.source_delivery", missing=snapshot.missing, differing=snapshot.differing,
+        ))
+    if getattr(summary, "unreadable_sources", ()):
+        parts.append(screen.t("dry_run.full.source_unreadable", count=len(summary.unreadable_sources)))
     text = f"{screen.t('dry_run.full.done')} {screen.join(parts)}"
     if summary.volatile:
         text += " " + screen.t("dry_run.full.volatile")

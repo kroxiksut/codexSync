@@ -139,6 +139,17 @@ class FirstRunScreen(Screen):
 
         after, after_inner = card(self.t("first_run.after.title"))
         after_inner.addWidget(label(self.t("first_run.after.body"), wrap=True))
+        after_inner.addWidget(label(self.t("first_run.setup.caption"), "muted", wrap=True))
+        for attr, key, page, target in (
+            ("setup_mappings", "mappings", "settings", "mappings"),
+            ("setup_places", "places", "projects", "places"),
+            ("setup_visibility", "visibility", "projects", "visibility"),
+            ("setup_scope", "scope", "sessions", "scope"),
+        ):
+            control = button(self.t(f"first_run.setup.{key}"))
+            control.clicked.connect(lambda _checked=False, page=page, target=target: self.host.go_to(page, target))
+            setattr(self, attr, control)
+            after_inner.addLayout(row(control))
         self.open_overview = button(self.t("first_run.after.open"))
         self.open_overview.clicked.connect(lambda: self.host.go_to("overview"))
         after_inner.addLayout(row(self.open_overview))
@@ -302,6 +313,8 @@ class FirstRunScreen(Screen):
         model = self.model
         palette = self.palette_
         controller = self.host.controller
+        for control in (self.setup_mappings, self.setup_places, self.setup_visibility, self.setup_scope):
+            control.setEnabled(controller.config_exists())
         self._render_workspaces()
         if controller.config_exists():
             self.banner.show_message(

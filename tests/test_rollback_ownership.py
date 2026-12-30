@@ -134,15 +134,7 @@ class RollbackKeepsTheJournalOpenTests(_Base):
     def test_codex_starting_inside_the_global_state_envelope_leaves_the_journal_open(self) -> None:
         before = _state(self.root.as_posix())
         after = _state(self.root.as_posix(), order=["p-beta", "p-alpha"])
-        self.state_file.write_bytes(before)
-        manager = BackupManager(self.root / "backups", "machine-a")
-        journal = self.journals.begin("chats", "a" * 64, 1, backup_snapshot=manager.snapshot_name, machine_id="machine-a")
-        manager.backup_file(self.state_file, self.state_file.name, side="local")
-        manager.finalize()
-        for state in (JournalState.BACKED_UP, JournalState.COMMITTING):
-            journal = self.journals.transition(journal, state)
-        self.state_file.write_bytes(after)
-        journal = self.journals.transition(journal, JournalState.RECOVERY_REQUIRED)
+        journal = self._interrupted_state("chats", before, after)
 
         with self._gate(_GateFailingAt(1)), self.assertRaises(SafetyPreconditionError):
             rollback_operation(self.config_path, journal.operation_id, dry_run=False)

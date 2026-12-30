@@ -118,6 +118,7 @@ from .exit_codes import ExitCode
 from .guardian_inventory import read_guardian_inventory
 from .logging_setup import configure_logging
 from .state_locator import locate_local_state_dir
+from .sqlite_audit import PlacementStatus
 from .progress import ProgressEvent
 from .models import AppConfig, LoggingConfig
 from .notifications import message as localized_message
@@ -1384,6 +1385,13 @@ def _print_full_preview(summary, config_path: Path, *, title: str) -> None:
         if coverage.local_unidentified:
             print("  some local history files could not be identified")
         print("  other machines' current local histories were not checked")
+    for snapshot in getattr(summary, "source_snapshots", ()):
+        check = (f"missing={snapshot.missing}, differing={snapshot.differing}"
+                 if snapshot.missing is not None else "delivery not checked")
+        print(f"  {snapshot.machine}: last publication={snapshot.handed_off_at_utc or 'unknown'}, "
+              f"last reported working={snapshot.working}, {check}")
+    if getattr(summary, "unreadable_sources", ()):
+        print("  unreadable handoff records: " + ", ".join(summary.unreadable_sources))
     if summary.chats_to_decide:
         print(
             f"  chats that need a decision first: {summary.chats_to_decide} "
@@ -1409,10 +1417,28 @@ def _print_handoff_result(result) -> None:
     if getattr(result, "codex_closed", False):
         print("Codex was open and quit when asked ([sync] close_codex).")
     print(f"File transfer finished on {result.machine}.")
+    assessment = getattr(result, "assessment", None)
+    if assessment is not None:
+        for stage, state in assessment.stages():
+            print(f"  {stage}: {state.value}")
+        for snapshot in result.source_snapshots:
+            print(f"  {snapshot.machine}: last publication={snapshot.handed_off_at_utc or 'unknown'}, "
+                  f"last reported working={snapshot.working}; live state unknown")
+        if result.unreadable_sources:
+            print("  unreadable handoff records: " + ", ".join(result.unreadable_sources))
+        if result.unannounced_publications:
+            print("  published without a new handoff record: " + ", ".join(result.unannounced_publications))
     if getattr(result, "catalogue_checked", False):
         print("  catalogue checked against file paths; visibility and latest chat pages are not verified")
     else:
         print("  chat visibility not checked: the catalogue was absent, unavailable, or not checked")
+    visibility = getattr(result, "visibility", None)
+    if visibility is not None and visibility.status is PlacementStatus.AVAILABLE:
+        print(
+            f"  catalogue paths: chats={visibility.chats}, not listed={visibility.unlisted}, "
+            f"another path={visibility.elsewhere}, older pages={visibility.older_pages}, "
+            f"unknown paths={visibility.unknown_paths}, unresolved files={visibility.unresolved_files}"
+        )
     deferred = getattr(result, "deferred", ())
     print(f"  {'processed from' if deferred else 'loaded from'}: {', '.join(result.taken) or 'nothing new'}")
     if deferred:
@@ -3111,7 +3137,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "sessions" and args.sessions_command == "working-catalog":
             directory = build_working_directory(
-                config_path, source_machine=args.source_machine, target_machine=args.target_machine,
+                config_path, source_machine=args.source_machine, target_machine=args.target_machine, with_titles=True,
             )
             print_chat_tree(directory, include_sub_threads=True, include_invalid=True, as_json=args.as_json)
             return int(ExitCode.OK)

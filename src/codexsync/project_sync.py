@@ -41,9 +41,9 @@ rule or answer places arrives *as it is* (``NO_PLACE_HERE``): Codex on Linux
 shows such a project and opens its chats (observed 2026-10-10), and nothing
 pretends a folder exists. Once the person says where it is here
 (`path_places`, D-033) the next merge moves the root there (``PLACED``); told
-not to carry it, it is ``SKIPPED``. Two projects of one machine whose
-different roots map onto one folder here are ``ROOTS_COLLAPSE`` and neither is
-touched: merging them would move the chats of one into the other.
+not to carry it, it is ``SKIPPED``. Projects whose different roots map onto
+one folder here are ``ROOTS_COLLAPSE``: merging them would move the chats
+of one into the other.
 
 An answer given after a peer's list was taken still takes effect: every peer
 list, taken or not, is read for projects that can now be added (``ADD``) or
@@ -108,7 +108,7 @@ NO_ROOT = "NO_ROOT"
 #: The root is another operating system's path and nothing says where it is
 #: here; the project is carried with that root as it is (D-034).
 NO_PLACE_HERE = "NO_PLACE_HERE"
-#: Two projects of one machine, with different roots, map onto one folder here.
+#: Different project roots map onto one folder here.
 ROOTS_COLLAPSE = "ROOTS_COLLAPSE"
 #: Different project ids share only part of their root sets.
 ROOT_SET_AMBIGUOUS = "ROOT_SET_AMBIGUOUS"
@@ -629,11 +629,13 @@ class RootNotPlaced(Exception):
 def root_key(path: str) -> str:
     """A root as compared: separators unified, case folded on Windows paths."""
     value = path.strip()
-    if value.startswith("\\\\?\\"):
-        value = value[4:]
-    windows = len(value) >= 2 and value[1] == ":" or "\\" in value
+    windows = path_flavor(value) in {"windows", "unc"} or "\\" in value
     if windows:
         value = value.replace("/", "\\").rstrip("\\").casefold()
+        if value.startswith("\\\\?\\unc\\"):
+            value = "\\\\" + value[8:]
+        elif value.startswith("\\\\?\\"):
+            value = value[4:]
         return value + "\\" if len(value) == 2 else value
     return value.rstrip("/") or "/"
 
@@ -697,6 +699,10 @@ def build_project_merge(
         (peer, False) for peer in sorted(taken_before, key=lambda item: item.machine)
         if peer.machine not in pending_machines and peer.machine != machine
     ]
+    collapsing = collapsing_project_roots(
+        (peer for peer, _ in pending + earlier), map_root,
+        skipped=skipped.difference(projects),
+    )
     translations: list[tuple[Publication, dict[str, str]]] = []
     # Chats a person took out of every project here (CS-444).
     apart_here = frozenset(_projectless(state))
@@ -718,7 +724,6 @@ def build_project_merge(
             continue
         if fresh:
             taken[peer.machine] = peer.publication_id
-        collapsing = _collapsing_ids(peer, map_root)
         translate: dict[str, str] = {}
         settled_now: set[str] = set()
         for peer_id in sorted(peer.projects):
@@ -726,7 +731,7 @@ def build_project_merge(
             item = _merge_one(
                 peer, peer_id, entry, projects, schema_id,
                 map_root=map_root, folder_exists=folder_exists,
-                collapsing=collapsing, skipped=skipped, published=published,
+                collapsing=(peer.machine, peer_id) in collapsing, skipped=skipped, published=published,
             )
             if item.kind is MergeKind.ADD:
                 code = _held_by(peer, peer_id, entry, in_effect, machine=machine, map_root=map_root)
@@ -1086,23 +1091,27 @@ def _mapped_roots(peer: Publication, entry: dict[str, Any], map_root: Callable[[
         return peer_roots, None, exc
 
 
-def _collapsing_ids(peer: Publication, map_root: Callable[[str, str], str]) -> frozenset[str]:
-    """Peer projects whose *different* roots map onto one folder here (CS-402).
-
-    The same folder under two ids on one machine is still one folder; two
-    folders that only the mapping makes one are two projects, and merging them
-    would put the chats of both under one.
-    """
-    by_target: dict[str, dict[str, set[str]]] = {}
-    for peer_id, entry in peer.projects.items():
-        peer_roots, roots, _ = _mapped_roots(peer, entry, map_root)
-        for raw, mapped in zip(peer_roots, roots or ()):
-            by_target.setdefault(root_key(mapped), {}).setdefault(root_key(raw), set()).add(peer_id)
-    collapsing: set[str] = set()
-    for sources in by_target.values():
-        if len(sources) > 1:
-            for ids in sources.values():
-                collapsing |= ids
+def collapsing_project_roots(
+    peers: Iterable[Publication], map_root: Callable[[str, str], str], *, skipped: frozenset[str] = frozenset(),
+) -> frozenset[tuple[str, str]]:
+    """Return (machine, project id) claims whose source roots collide here."""
+    by_target: dict[str, dict[tuple[str, str], set[str]]] = {}
+    for peer in peers:
+        if peer.schema_id != ELECTRON_V2_SCHEMA:
+            continue
+        for peer_id, entry in peer.projects.items():
+            if peer_id in skipped:
+                continue
+            peer_roots, roots, _ = _mapped_roots(peer, entry, map_root)
+            for raw, mapped in zip(peer_roots, roots or ()):
+                claims = by_target.setdefault(root_key(mapped), {})
+                claims.setdefault((peer.machine, peer_id), set()).add(root_key(raw))
+    collapsing: set[tuple[str, str]] = set()
+    for claims in by_target.values():
+        roots = set().union(*claims.values())
+        if len(roots) > 1 and (len({project_id for _, project_id in claims}) > 1
+                               or any(len(claim_roots) > 1 for claim_roots in claims.values())):
+            collapsing.update(claims)
     return frozenset(collapsing)
 
 
@@ -1115,7 +1124,7 @@ def _merge_one(
     *,
     map_root: Callable[[str, str], str],
     folder_exists: Callable[[str], bool],
-    collapsing: frozenset[str] = frozenset(),
+    collapsing: bool = False,
     skipped: frozenset[str] = frozenset(),
     published: dict[str, set[str]] | None = None,
 ) -> ProjectMergeItem:
@@ -1126,6 +1135,8 @@ def _merge_one(
         local_roots = project_root_paths(schema_id, projects[peer_id])
         local_keys = {root_key(root) for root in local_roots}
         if roots is not None and _follows_a_place(local_roots, peer_roots, roots, folder_exists):
+            if collapsing:
+                return ProjectMergeItem(peer.machine, peer_id, MergeKind.AMBIGUOUS, None, name, roots, (ROOTS_COLLAPSE,))
             return ProjectMergeItem(peer.machine, peer_id, MergeKind.PLACED, peer_id, name, roots, (ROOT_PLACED,))
         same = local_keys == {root_key(root) for root in (roots if roots is not None else peer_roots)}
         codes = () if same else (ROOT_DIFFERS,)
@@ -1141,7 +1152,7 @@ def _merge_one(
                                 (ROOT_MAPPING_AMBIGUOUS,))
     if not roots:
         return ProjectMergeItem(peer.machine, peer_id, MergeKind.AMBIGUOUS, None, name, (), (NO_ROOT,))
-    if peer_id in collapsing:
+    if collapsing:
         return ProjectMergeItem(peer.machine, peer_id, MergeKind.AMBIGUOUS, None, name, roots, (ROOTS_COLLAPSE,))
 
     wanted = {root_key(root) for root in roots}

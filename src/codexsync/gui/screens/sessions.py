@@ -15,8 +15,10 @@ in memory.
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QComboBox, QTreeWidget, QTreeWidgetItem
+from PySide6.QtWidgets import QComboBox, QGridLayout, QTreeWidget, QTreeWidgetItem
 
+from ...chat_directory import ChatKind
+from ...session_catalog import SessionState
 from ..controller import Failure, Outcome
 from ..widgets import Banner, Cell, button, card, command, fill_table, human_size, label, machine_combo, row, selected_data, set_tone, table
 from .base import Model, Screen
@@ -252,6 +254,10 @@ class SessionsScreen(Screen):
 
         self.read(self.host.controller.session_index, apply, kind="session_index")
 
+    def reveal(self, target: str) -> None:
+        if target == "scope":
+            self.show_widget(self.scope_tree)
+
     def _render_index(self) -> None:
         model = self.model
         palette = self.palette_
@@ -304,6 +310,7 @@ class SessionsScreen(Screen):
         """Projects and chats this machine should carry, as a tree of checkboxes."""
         frame, inner = card(self.t("sessions.scope.title"))
         inner.addWidget(label(self.t("sessions.scope.caption"), "muted", wrap=True))
+        inner.addWidget(label(self.t("sessions.scope.tree_hint"), "muted", wrap=True))
         self.scope_tree = QTreeWidget()
         self.scope_tree.setColumnCount(2)
         self.scope_tree.setHeaderLabels([
@@ -311,6 +318,7 @@ class SessionsScreen(Screen):
         ])
         self.scope_tree.setMinimumHeight(200)
         self.scope_tree.itemChanged.connect(self._scope_changed)
+        self.scope_tree.itemExpanded.connect(self._expand_scope_group)
         inner.addWidget(self.scope_tree, stretch=1)
         self.scope_summary = label("", "muted", wrap=True)
         inner.addWidget(self.scope_summary)
@@ -322,7 +330,15 @@ class SessionsScreen(Screen):
         self.scope_clear.clicked.connect(self.clear_working_set)
         self.scope_catalog_button = button(self.t("sessions.scope.load_catalog"))
         self.scope_catalog_button.clicked.connect(self.load_scope_catalog)
-        inner.addLayout(row(self.scope_catalog_button, self.scope_preview, self.scope_take, self.scope_clear))
+        # Long translated labels must fit even in a narrow window.
+        self.scope_actions = QGridLayout()
+        self.scope_actions.setSpacing(8)
+        for widget, row_index, column in (
+            (self.scope_catalog_button, 0, 0), (self.scope_preview, 0, 1),
+            (self.scope_take, 1, 0), (self.scope_clear, 1, 1),
+        ):
+            self.scope_actions.addWidget(widget, row_index, column)
+        inner.addLayout(self.scope_actions)
         return frame
 
     def activated(self) -> None:
@@ -439,6 +455,19 @@ class SessionsScreen(Screen):
     def _scope_changed(self, item, column: int) -> None:
         if column != 0 or getattr(self, "_filling_scope", False):
             return
+        if item.data(0, Qt.UserRole + 1) == "chat":
+            chat_id = item.data(0, Qt.UserRole)
+            chosen = set(self.model.scope_chats)
+            if item.checkState(0) == Qt.Checked:
+                chosen.add(chat_id)
+            else:
+                chosen.discard(chat_id)
+            self.model.scope_chats = tuple(sorted(chosen))
+            self.model.scope = None
+            self.model.scope_preview = False
+            self._scope_drawn = self._scope_key()
+            self._render_scope()
+            return
         chosen: list[str] = []
         shown: set[str] = set()
         root = self.scope_tree.invisibleRootItem()
@@ -455,6 +484,7 @@ class SessionsScreen(Screen):
         self.model.scope_projects = tuple(chosen)
         self.model.scope = None
         self.model.scope_preview = False
+        self._refresh_scope_children(item)
         # The tree already shows this choice; redrawing it would only lose
         # the scroll position.
         self._scope_drawn = self._scope_key()
@@ -487,7 +517,7 @@ class SessionsScreen(Screen):
         store that is merely no longer watched has not stopped.
         """
         model = self.model
-        if model.scope_busy:
+        if model.scope_busy or model.busy or model.action_busy:
             return
         if model.scope_pair != self._pair():
             # The ticks on screen were chosen for another pair; show the set
@@ -506,6 +536,9 @@ class SessionsScreen(Screen):
             model.scope_busy = False
             model.scope = outcome
             model.scope_preview = False
+            if outcome.ok:
+                model.scan = model.scan_pair = model.action_result = None
+                model.decided = False
 
         self.host.run(
             self.page,
@@ -524,7 +557,7 @@ class SessionsScreen(Screen):
         is said rather than hidden behind "carry everything".
         """
         model = self.model
-        if model.scope_busy:
+        if model.scope_busy or model.busy or model.action_busy:
             return
         model.source, model.target = self._pair()
         if model.scope_pair != (model.source, model.target):
@@ -545,6 +578,8 @@ class SessionsScreen(Screen):
                 model.scope_projects = ()
                 model.scope_chats = ()
                 model.scope = None
+                model.scan = model.scan_pair = model.action_result = None
+                model.decided = False
             else:
                 # Not stored: the set that is still in force stays on screen,
                 # with the reason, instead of a "carry everything" that is not so.
@@ -559,7 +594,46 @@ class SessionsScreen(Screen):
 
     def _scope_key(self) -> tuple:
         """What the scope tree is drawn from; it is redrawn only when this changes."""
-        return (self.model.scope_directory or self.model.directory, self.model.scope_projects)
+        return (self.model.scope_directory or self.model.directory, self.model.scope_projects, self.model.scope_chats)
+
+    def _expand_scope_group(self, item) -> None:
+        """Populate chat choices only when a project is expanded."""
+        if item.childCount() != 1 or item.child(0).data(0, Qt.UserRole + 1) != "placeholder":
+            return
+        group_id = item.data(0, Qt.UserRole)
+        chats = getattr(self, "_scope_chat_groups", {}).get(group_id, ())
+        self._filling_scope = True
+        try:
+            item.takeChild(0)
+            for chat in chats:
+                child = QTreeWidgetItem([chat.title or chat.short_id, ""])
+                child.setData(0, Qt.UserRole, chat.session_id)
+                child.setData(0, Qt.UserRole + 1, "chat")
+                child.setToolTip(0, chat.session_id)
+                child.setFlags(child.flags() | Qt.ItemIsUserCheckable)
+                item.addChild(child)
+            self._refresh_scope_children(item)
+        finally:
+            self._filling_scope = False
+
+    def _refresh_scope_children(self, item) -> None:
+        if item.parent() is not None:
+            return
+        group_id = item.data(0, Qt.UserRole)
+        project_chosen = bool(group_id and group_id in self.model.scope_projects)
+        filling = getattr(self, "_filling_scope", False)
+        self._filling_scope = True
+        try:
+            for index in range(item.childCount()):
+                child = item.child(index)
+                if child.data(0, Qt.UserRole + 1) != "chat":
+                    continue
+                chosen = project_chosen or child.data(0, Qt.UserRole) in self.model.scope_chats
+                flags = child.flags()
+                child.setFlags(flags & ~Qt.ItemIsEnabled if project_chosen else flags | Qt.ItemIsEnabled)
+                child.setCheckState(0, Qt.Checked if chosen else Qt.Unchecked)
+        finally:
+            self._filling_scope = filling
 
     def _fill_scope_tree(self) -> None:
         # A scan redraws the page on every progress report; rebuilding a tree
@@ -568,7 +642,7 @@ class SessionsScreen(Screen):
         drawn = getattr(self, "_scope_drawn", None)
         # The directory by identity: comparing two scans by value would walk
         # every chat on every redraw, which is the cost this avoids.
-        if drawn is not None and drawn[0] is key[0] and drawn[1] == key[1]:
+        if drawn is not None and drawn[0] is key[0] and drawn[1:] == key[1:]:
             return
         self._scope_drawn = key
         outcome = self.model.scope_directory or self.model.directory
@@ -577,9 +651,13 @@ class SessionsScreen(Screen):
             return
         directory = outcome.value
         counts: dict[str, int] = {}
+        self._scope_chat_groups = {}
         for chat in directory.chats:
             if chat.project_id:
                 counts[chat.project_id] = counts.get(chat.project_id, 0) + 1
+            if chat.kind is ChatKind.TOP_LEVEL and chat.state in {SessionState.ACTIVE, SessionState.ARCHIVED}:
+                group_id = chat.project_id if chat.project_id in directory.projects else None
+                self._scope_chat_groups.setdefault(group_id, []).append(chat)
         self._filling_scope = True
         try:
             self.scope_tree.clear()
@@ -594,17 +672,34 @@ class SessionsScreen(Screen):
                 item.setData(0, Qt.UserRole, view.project_id)
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                 item.setCheckState(0, Qt.Checked if view.project_id in chosen else Qt.Unchecked)
+                self._add_scope_placeholder(item, view.project_id)
                 self.scope_tree.addTopLevelItem(item)
+            if self._scope_chat_groups.get(None):
+                group = QTreeWidgetItem([self.t("chats.no_project"), ""])
+                self._add_scope_placeholder(group, None)
+                self.scope_tree.addTopLevelItem(group)
         finally:
             self._filling_scope = False
 
+    def _add_scope_placeholder(self, item, group_id) -> None:
+        if self._scope_chat_groups.get(group_id):
+            placeholder = QTreeWidgetItem([""])
+            placeholder.setData(0, Qt.UserRole + 1, "placeholder")
+            item.addChild(placeholder)
+
     def _render_scope(self) -> None:
         model = self.model
-        self.scope_catalog_button.setEnabled(all(self._pair()) and not model.scope_directory_busy)
-        self.scope_preview.setEnabled(bool(model.scope_projects or model.scope_chats) and not model.scope_busy
+        # A save uses the captured pair and selection. Keep the controls stable
+        # until its result is shown, including while a preview is running.
+        self.source.setEnabled(not model.scope_busy)
+        self.target.setEnabled(not model.scope_busy)
+        self.scope_tree.setEnabled(not model.scope_busy and not model.scope_directory_busy)
+        self.scope_catalog_button.setEnabled(all(self._pair()) and not model.scope_directory_busy and not model.scope_busy)
+        self.scope_preview.setEnabled(not model.scope_busy and not model.scope_directory_busy
                                       and all(self._pair()) and model.scope_pair == self._pair())
-        self.scope_take.setEnabled(bool(model.scope_projects or model.scope_chats) and not model.scope_busy)
-        self.scope_clear.setEnabled(bool(model.scope_projects or model.scope_chats) and not model.scope_busy)
+        can_save = not (model.scope_busy or model.busy or model.action_busy or model.scope_directory_busy)
+        self.scope_take.setEnabled(bool(model.scope_projects or model.scope_chats) and can_save)
+        self.scope_clear.setEnabled(bool(all(self._pair())) and can_save and model.scope_pair == self._pair())
         if model.scope_directory is not None and not model.scope_directory.ok:
             text = self.failure_text(model.scope_directory)
         elif model.scope_directory_busy or model.scope_busy:
@@ -612,6 +707,7 @@ class SessionsScreen(Screen):
         elif model.scope is not None and model.scope.ok and model.scope.value is not None:
             scope = model.scope.value
             text = self.join([
+                self.t("sessions.scope.all") if model.scope_preview and not model.scope_projects and not model.scope_chats else "",
                 self.p("sessions.scope.count", scope.chat_count),
                 self.t("sessions.scope.size", size=human_size(scope.total_bytes)),
                 self.t(
@@ -653,7 +749,7 @@ class SessionsScreen(Screen):
 
     def scan(self) -> None:
         model = self.model
-        if model.busy or model.action_busy:
+        if model.busy or model.action_busy or model.scope_busy:
             return
         model.source, model.target = self._pair()
         model.pair = (model.source, model.target)
@@ -792,7 +888,7 @@ class SessionsScreen(Screen):
     def apply(self, *, dry_run: bool) -> None:
         model = self.model
         scan = self._scan()
-        if scan is None or model.action_busy:
+        if scan is None or model.action_busy or model.scope_busy:
             return
         plan = scan.plan
         decided = sum(1 for item in plan.writable_items if "RESOLVED_BY_RULE" in item.codes)
@@ -838,7 +934,7 @@ class SessionsScreen(Screen):
         model = self.model
         palette = self.palette_
         busy = model.busy or model.action_busy
-        self.scan_button.setEnabled(not busy)
+        self.scan_button.setEnabled(not busy and not model.scope_busy)
         scan = self._scan()
         self._fill_scope_tree()
         self._render_scope()
@@ -976,8 +1072,8 @@ class SessionsScreen(Screen):
             self.plan_note.setText(self.join(notes))
             ready = not plan.volatile and not decide and bool(plan.writable_items)
         busy = model.busy or model.action_busy
-        self.dry_button.setEnabled(ready and not busy)
-        self.apply_button.setEnabled(ready and not busy)
+        self.dry_button.setEnabled(ready and not busy and not model.scope_busy)
+        self.apply_button.setEnabled(ready and not busy and not model.scope_busy)
 
         text, tone = "", None
         if model.action_busy:

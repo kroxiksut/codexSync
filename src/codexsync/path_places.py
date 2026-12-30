@@ -263,7 +263,7 @@ def learned_rules(board: PlacesBoard, machine: str) -> list[PathMappingRule]:
     """Every rule the memory gives *into* ``machine``, from any other machine."""
     rules: dict[tuple[str, str, str], PathMappingRule] = {}
 
-    def add(source: str, source_prefix: str, target_prefix: str, origin: str) -> None:
+    def add(source: str, source_prefix: str, target_prefix: str, origin: str, *, confirmed_here: bool = False) -> None:
         if source == machine or path_flavor(source_prefix) is None or path_flavor(target_prefix) is None:
             # A rule that cannot be parsed would fail every mapping, not just this one.
             return
@@ -281,11 +281,12 @@ def learned_rules(board: PlacesBoard, machine: str) -> list[PathMappingRule]:
             source_prefix=source_prefix,
             target_prefix=target_prefix,
             case_sensitive=case_sensitive_on(board.system_of(source)),
+            confirmed_here=confirmed_here,
         )
 
     own = board.boards.get(machine)
     for place in own.places if own is not None else ():
-        add(place.peer, place.there, place.here, "told-here")
+        add(place.peer, place.there, place.here, "told-here", confirmed_here=place.scope == SCOPE_PROJECT)
     for other, places in sorted(board.boards.items()):
         if other == machine:
             continue

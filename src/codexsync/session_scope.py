@@ -98,6 +98,7 @@ def build_session_scope(
     projects: tuple[str, ...] = (),
     chats: tuple[str, ...] = (),
     placements: "object | None" = None,
+    include_all: bool = False,
 ) -> SessionScope:
     """Expand chosen projects and chats into the sessions they cover.
 
@@ -110,6 +111,9 @@ def build_session_scope(
     It is used for one thing: saying which chats of the set cannot be written
     into `.codex` here, so a screen can show that limit instead of letting a
     person find out by a chat never appearing.
+
+    ``include_all`` previews every usable chat without changing the saved
+    choice. It avoids doing a title and id lookup for every chat in the list.
     """
     wanted_projects, unresolved_projects = _resolve_projects(directory, projects)
     chosen: dict[str, ChatEntry] = {}
@@ -117,7 +121,7 @@ def build_session_scope(
     usable = {SessionState.ACTIVE, SessionState.ARCHIVED}
 
     for chat in directory.chats:
-        if chat.state in usable and chat.project_id and chat.project_id in wanted_projects:
+        if chat.state in usable and (include_all or chat.project_id in wanted_projects):
             chosen[chat.session_id] = chat
     for reference in chats:
         found = directory.find(reference)
@@ -211,8 +215,14 @@ def save_target_scope(scope: SessionScope, plans_dir: Path, target_machine: str)
 
 def read_target_scope(plans_dir: Path, source_machine: str, target_machine: str) -> SessionScope:
     current = target_scope_path(plans_dir, target_machine)
-    if current.exists():
-        return load_session_scope(current)
+    try:
+        current.lstat()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise ValueError(f"Cannot read working set in {current}: {exc}") from exc
+    else:
+        return load_session_scope(current, allow_missing=False)
     # Legacy names contain a pair without separate machine fields. Multiple
     # possible matches must never be combined or silently preferred.
     suffix = f"-{_file_safe(target_machine)}.json"
@@ -220,7 +230,7 @@ def read_target_scope(plans_dir: Path, source_machine: str, target_machine: str)
                         if path.name.endswith(suffix))
     if not candidates:
         return SessionScope()
-    choices = [load_session_scope(path) for path in candidates]
+    choices = [load_session_scope(path, allow_missing=False) for path in candidates]
     if len({(tuple(sorted(s.projects)), tuple(sorted(s.chats))) for s in choices}) > 1:
         raise ValueError(f"Different legacy working sets may belong to {target_machine!r}; "
                          "save an explicit working set for this target")
@@ -248,17 +258,24 @@ def save_session_scope(scope: SessionScope, path: Path) -> Path:
     return path
 
 
-def load_session_scope(path: Path) -> SessionScope:
-    """Read a stored working set. A missing file is an empty set, not an error."""
-    if not path.is_file():
-        return SessionScope()
-    raw = json.loads(path.read_text(encoding="utf-8"))
+def load_session_scope(path: Path, *, allow_missing: bool = True) -> SessionScope:
+    """Read a stored working set. Only an absent optional file gives an empty set."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        if allow_missing:
+            return SessionScope()
+        raise ValueError(f"Working set disappeared while reading {path}") from exc
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot read working set in {path}: {exc}") from exc
     if not isinstance(raw, dict) or raw.get("format") != SCOPE_FORMAT:
         raise ValueError(f"unsupported working-set format in {path}")
-    return SessionScope(
-        projects=tuple(str(item) for item in raw.get("projects", ())),
-        chats=tuple(str(item) for item in raw.get("chats", ())),
-    )
+    projects, chats = raw.get("projects"), raw.get("chats")
+    if not isinstance(projects, list) or not isinstance(chats, list) or any(
+        not isinstance(item, str) for item in (*projects, *chats)
+    ):
+        raise ValueError(f"Invalid projects or chats in working set {path}")
+    return SessionScope(projects=tuple(projects), chats=tuple(chats))
 
 
 def _file_safe(value: str) -> str:

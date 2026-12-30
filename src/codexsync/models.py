@@ -290,6 +290,8 @@ class DestinationPrecondition:
     inode: int | None = None
     #: A session destination is also bound to the confirmed logical content.
     content_sha256: str | None = None
+    #: Ordinary files and rollback copies can instead bind the stored bytes.
+    raw_sha256: str | None = None
 
 
 @dataclass(slots=True, frozen=True)

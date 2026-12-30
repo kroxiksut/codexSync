@@ -8,6 +8,8 @@ from codexsync.app import HandoffResult
 from codexsync.cli import _print_handoff_result
 from codexsync.handoff import HandoffRecord, STATE_HANDED_OFF
 from codexsync.thread_catalogue import RefreshStatus
+from codexsync.preflight import SessionVisibility
+from codexsync.sqlite_audit import PlacementStatus
 try:
     from codexsync.gui.screens.sync import full_sync_result
 except ImportError:  # GUI is an optional dependency.
@@ -51,7 +53,8 @@ class HandoffReportingTests(unittest.TestCase):
                     self.assertIn("sync.note.visibility_unchecked", full_sync_result(Screen(), result))
 
     def test_catalogue_presence_does_not_prove_the_latest_page_is_shown(self):
-        result = self.result(RefreshStatus.NOT_NEEDED)
+        result = replace(self.result(RefreshStatus.NOT_NEEDED),
+                         visibility=SessionVisibility(PlacementStatus.AVAILABLE))
         with redirect_stdout(io.StringIO()) as output:
             _print_handoff_result(result)
         self.assertIn("latest", output.getvalue().lower())

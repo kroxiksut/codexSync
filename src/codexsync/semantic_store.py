@@ -42,11 +42,14 @@ from the manifest instead of from the files, that is the moment to add them.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import functools
 import hashlib
+from itertools import islice
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -59,10 +62,24 @@ from .jsonl_codec import (
 from .exceptions import FailSafeError
 from .semantic_transfer import conflict_id_for
 from .fs_replace import replace_with_retry
+from .work_scheduler import WorkScheduler
 
 
+LOG = logging.getLogger(__name__)
 SEMANTIC_MANIFEST_FORMAT = "codexsync-semantic-manifest-v1"
 MANIFEST_DIR_NAME = "manifest"
+_MANIFEST_ERRORS = (*JSONL_READ_ERRORS, FailSafeError)
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticRecord:
+    session_id: str
+    state: str
+    sha256: str
+    record_count: int
+    byte_count: int
+    parent_id: str | None = None
+    agreed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,10 +165,25 @@ class SemanticStore:
         is the same entry and does not advance the generation, so a repeated run
         neither grows the store nor rewrites a file the cloud has already synced.
         """
-        session_hash = session_hash_for(session_id)
-        previous = self.own_entry(session_hash)
+        return self._record(SemanticRecord(session_id, state, sha256, record_count, byte_count, parent_id, agreed))
+
+    def _record(self, record: SemanticRecord) -> SemanticEntry:
+        previous, entry = self._prepare_entry(record)
+        if entry is not previous:
+            path = self._entry_path(self.machine_id, entry.session_hash)
+            stage = _manifest_stage(path)
+            try:
+                _write_verified_json(stage, _serialise(entry))
+                self._publish_if_unchanged(stage, path, previous)
+            finally:
+                stage.unlink(missing_ok=True)
+        return entry
+
+    def _prepare_entry(self, record: SemanticRecord) -> tuple[SemanticEntry | None, SemanticEntry]:
+        session_hash = session_hash_for(record.session_id)
+        previous = self._read(self._entry_path(self.machine_id, session_hash), for_write=True)
         base_sha, base_records = (
-            (sha256, record_count) if agreed
+            (record.sha256, record.record_count) if record.agreed
             else (
                 (previous.base_sha256, previous.base_record_count) if previous
                 else (None, None)
@@ -159,23 +191,83 @@ class SemanticStore:
         )
         candidate = SemanticEntry(
             self.machine_id, session_hash,
-            previous.generation if previous else 1,
-            branch_id_for(session_hash, sha256), state, sha256, record_count, byte_count,
-            session_hash_for(parent_id) if parent_id else None,
+            previous.generation + 1 if previous else 1,
+            branch_id_for(session_hash, record.sha256), record.state, record.sha256,
+            record.record_count, record.byte_count,
+            session_hash_for(record.parent_id) if record.parent_id else None,
             base_sha, base_records, self._peer_generations(session_hash), _now(),
         )
         if previous is not None and _same_content(previous, candidate):
-            return previous
-        entry = SemanticEntry(
-            candidate.machine_id, candidate.session_hash,
-            (previous.generation + 1) if previous else 1,
-            candidate.branch_id, candidate.state, candidate.sha256,
-            candidate.record_count, candidate.byte_count, candidate.parent_hash,
-            candidate.base_sha256, candidate.base_record_count, candidate.peers,
-            candidate.recorded_at_utc,
-        )
-        _write_json_atomic(self._entry_path(self.machine_id, session_hash), _serialise(entry))
-        return entry
+            return previous, previous
+        return previous, candidate
+
+    def _record_serially(self, records: Iterable[SemanticRecord]) -> int:
+        recorded = 0
+        for record in records:
+            try:
+                self._record(record)
+                recorded += 1
+            except _MANIFEST_ERRORS:
+                LOG.exception("Could not record a semantic manifest entry for one session")
+        return recorded
+
+    def record_batch(self, records: Iterable[SemanticRecord], scheduler: WorkScheduler | None) -> int:
+        """Record independent entries after commit under the caller's mutation lock.
+
+        Stage a bounded group across I/O workers, then publish verified entries
+        on the caller in input order. Without a mutation lock the caller passes
+        no scheduler and retains the serial path used by a run with no copies.
+        """
+        if scheduler is None:
+            return self._record_serially(records)
+
+        def prepare(job):
+            record, _, stage = job
+            try:
+                previous, entry = self._prepare_entry(record)
+                if entry is not previous:
+                    _write_verified_json(stage, _serialise(entry))
+                return previous, entry
+            except (*_MANIFEST_ERRORS, UnicodeError, json.JSONDecodeError):
+                LOG.exception("Could not stage a semantic manifest entry for one session")
+                return None
+
+        recorded = 0
+        pending = iter(records)
+        with scheduler.mutation() as work:
+            while batch := list(islice(pending, scheduler.io_workers)):
+                paths = [self._entry_path(self.machine_id, session_hash_for(record.session_id)) for record in batch]
+                if len(batch) == 1 or len(set(paths)) != len(paths):
+                    recorded += self._record_serially(batch)
+                    continue
+                jobs = [(record, path, _manifest_stage(path)) for record, path in zip(batch, paths)]
+                try:
+                    results = work.map_prepare(prepare, jobs)
+                    for (_, path, stage), result in zip(jobs, results):
+                        if result is None:
+                            continue
+                        previous, entry = result
+                        try:
+                            if entry is not previous:
+                                work.commit(
+                                    "semantic-manifest",
+                                    lambda: self._publish_if_unchanged(stage, path, previous),
+                                )
+                            recorded += 1
+                        except _MANIFEST_ERRORS:
+                            LOG.exception("Could not publish a semantic manifest entry for one session")
+                finally:
+                    for _, _, stage in jobs:
+                        try:
+                            stage.unlink(missing_ok=True)
+                        except OSError:
+                            LOG.exception("Could not remove a staged semantic manifest entry")
+        return recorded
+
+    def _publish_if_unchanged(self, stage: Path, path: Path, previous: SemanticEntry | None) -> None:
+        if self._read(path, for_write=True) != previous:
+            raise FailSafeError("Semantic manifest entry changed during preparation")
+        _publish_manifest_entry(stage, path)
 
     def own_entry(self, session_hash: str) -> SemanticEntry | None:
         return self._read(self._entry_path(self.machine_id, session_hash))
@@ -243,17 +335,30 @@ class SemanticStore:
             if machine.is_dir() and (machine / f"{session_hash}.json").is_file()
         ]
 
-    def _read(self, path: Path) -> SemanticEntry | None:
+    def _read(self, path: Path, *, for_write: bool = False) -> SemanticEntry | None:
+        def invalid() -> None:
+            if for_write:
+                raise FailSafeError(f"Invalid semantic manifest entry at {path}; keeping it for inspection")
+            return None
+
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            if for_write:
+                raise FailSafeError(f"Cannot read semantic manifest entry {path}; keeping it for inspection") from exc
             return None
         if not isinstance(raw, dict) or raw.get("format") != SEMANTIC_MANIFEST_FORMAT:
+            if for_write:
+                raise FailSafeError(
+                    f"Unsupported semantic manifest entry format at {path}; keep it for a compatible reader"
+                )
             return None
         declared = raw.get("entry_digest")
         body = {key: value for key, value in raw.items() if key != "entry_digest"}
         if not isinstance(declared, str) or declared != _digest(body):
-            return None
+            return invalid()
         try:
             entry = SemanticEntry(
                 str(raw["machine_id"]), str(raw["session_hash"]), int(raw["generation"]),
@@ -265,14 +370,14 @@ class SemanticStore:
                 {str(k): int(v) for k, v in (raw.get("peers") or {}).items()},
                 str(raw.get("recorded_at_utc", "")),
             )
-        except (KeyError, TypeError, ValueError):
-            return None
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return invalid()
         # The file's own name is part of its identity: an entry moved or copied
         # under another session or machine is not that session's entry.
         if entry.session_hash != path.stem or entry.machine_id != path.parent.name:
-            return None
+            return invalid()
         if entry.branch_id != branch_id_for(entry.session_hash, entry.sha256):
-            return None
+            return invalid()
         return entry
 
     def _regressed(self, entry: SemanticEntry) -> bool:
@@ -521,24 +626,21 @@ def _write_json(path: Path, payload: dict) -> None:
     _chmod_file(path)
 
 
-def _write_json_atomic(path: Path, payload: dict) -> None:
-    """Stage, verify what landed, then replace in one step.
+def _manifest_stage(destination: Path) -> Path:
+    return destination.with_name(f".{destination.name}.{uuid4().hex}.tmp")
 
-    The verification reads the staged bytes back rather than trusting the write,
-    so a truncated or partially flushed entry never becomes the entry.
-    """
+
+def _write_verified_json(path: Path, payload: dict) -> None:
+    """Read the staged bytes back so a partial write never becomes an entry."""
     _ensure_private_dir(path.parent)
-    stage = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    try:
-        _write_json(stage, payload)
-        written = json.loads(stage.read_text(encoding="utf-8"))
-        if written != payload:
-            raise FailSafeError("Semantic manifest entry failed verification before commit")
-        replace_with_retry(stage, path)
-    except Exception:
-        stage.unlink(missing_ok=True)
-        raise
-    _chmod_file(path)
+    _write_json(path, payload)
+    if json.loads(path.read_text(encoding="utf-8")) != payload:
+        raise FailSafeError("Semantic manifest entry failed verification before commit")
+
+
+def _publish_manifest_entry(stage: Path, destination: Path) -> None:
+    replace_with_retry(stage, destination)
+    _chmod_file(destination)
 
 
 def _now() -> str:

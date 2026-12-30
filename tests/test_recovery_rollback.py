@@ -95,6 +95,21 @@ class _Sandbox(unittest.TestCase):
         [path] = list(self.journals.root.glob("*.json"))
         return self.journals.load(path.stem)
 
+    def _interrupted_state(self, family: str, before: bytes, after: bytes):
+        """Post-validation failed and Codex started before the immediate rollback."""
+        self.state_file.write_bytes(before)
+        operation = OperationKind.REPAIR_APPLY if family == "repair" else OperationKind.CHAT_MOVE
+        with patch("codexsync.app.validate_global_state_references", side_effect=FailSafeError("post-validation")):
+            with self.assertRaisesRegex(FailSafeError, "post-validation"):
+                commit_global_state(
+                    self.cfg, _GateFailingAt(3), operation, family=family, plan_id="a" * 64, action_count=1,
+                    state_root=self.local, source=self.state_file, original=before, candidate=after,
+                )
+        self.assertEqual(self.state_file.read_bytes(), after)
+        journal = self._only_journal()
+        self.assertEqual(journal.state, JournalState.RECOVERY_REQUIRED)
+        return journal
+
 
 class CommitGlobalStateFailureTests(_Sandbox):
     """CS-291 and the re-hash half of CS-304."""
@@ -112,6 +127,40 @@ class CommitGlobalStateFailureTests(_Sandbox):
             source=self.state_file, original=self.original if original is None else original,
             candidate=self.candidate,
         )
+
+    def test_post_validation_failure_preserves_a_later_edit(self) -> None:
+        later = _state(self.root.as_posix(), order=["p-alpha"])
+
+        def changed_during_validation(_candidate):
+            self.state_file.write_bytes(later)
+            raise FailSafeError("post-validation failed")
+
+        with patch("codexsync.app.validate_global_state_references", side_effect=changed_during_validation):
+            with self.assertRaises(FailSafeError):
+                self._commit(_StoppedGate())
+        self.assertEqual(self.state_file.read_bytes(), later)
+        self.assertEqual(self._only_journal().state, JournalState.RECOVERY_REQUIRED)
+
+    def test_a_valid_but_different_post_commit_file_is_not_reported_as_committed(self) -> None:
+        from codexsync.guardian_schema import validate_global_state_references
+
+        later = _state(self.root.as_posix(), order=["p-alpha"])
+
+        def changed_during_validation(candidate):
+            self.state_file.write_bytes(later)
+            return validate_global_state_references(candidate)
+
+        with patch("codexsync.app.validate_global_state_references", side_effect=changed_during_validation):
+            with self.assertRaises(FailSafeError):
+                self._commit(_StoppedGate())
+        self.assertEqual(self.state_file.read_bytes(), later)
+        self.assertEqual(self._only_journal().state, JournalState.RECOVERY_REQUIRED)
+
+    def test_backup_pruning_failure_does_not_undo_a_committed_state(self) -> None:
+        with patch.object(BackupManager, "prune", side_effect=OSError("retention unavailable")):
+            self.assertEqual(self._commit(_StoppedGate()), 1)
+        self.assertEqual(self.state_file.read_bytes(), self.candidate)
+        self.assertEqual(self._only_journal().state, JournalState.COMMITTED)
 
     def test_codex_starting_before_the_commit_phase_closes_the_journal(self) -> None:
         with self.assertRaises(SafetyPreconditionError):
@@ -197,23 +246,10 @@ class CommitGlobalStateFailureTests(_Sandbox):
 class GlobalStateRollbackTests(_Sandbox):
     """CS-292: the global state goes back through `commit_global_state`."""
 
-    def _interrupted(self, family: str, before: bytes, after: bytes) -> str:
-        """A commit that replaced the file and died before closing its journal."""
-        self.state_file.write_bytes(before)
-        manager = BackupManager(self.root / "backups", "machine-a")
-        journal = self.journals.begin(family, "a" * 64, 1, backup_snapshot=manager.snapshot_name)
-        manager.backup_file(self.state_file, self.state_file.name, side="local")
-        manager.finalize()
-        journal = self.journals.transition(journal, JournalState.BACKED_UP)
-        journal = self.journals.transition(journal, JournalState.COMMITTING)
-        self.state_file.write_bytes(after)
-        self.journals.transition(journal, JournalState.RECOVERY_REQUIRED)
-        return journal.operation_id
-
     def test_rollback_puts_the_global_state_back_and_closes_the_journal(self) -> None:
         before = _state(self.root.as_posix())
         after = _state(self.root.as_posix(), order=["p-beta", "p-alpha"])
-        operation_id = self._interrupted("chats", before, after)
+        operation_id = self._interrupted_state("chats", before, after).operation_id
         [info] = list_journals(self.config_path)
         self.assertTrue(info.can_rollback)
         self.assertIsNone(info.rollback_refusal)
@@ -235,13 +271,15 @@ class GlobalStateRollbackTests(_Sandbox):
         self.assertEqual(families, ["chats", "restore"], "the rollback's own write is journalled")
 
     def test_an_invalid_snapshot_state_is_refused_before_the_journal_is_closed(self) -> None:
-        operation_id = self._interrupted("repair", b"{not json", _state(self.root.as_posix()))
+        operation_id = self._interrupted_state("repair", b"{not json", _state(self.root.as_posix())).operation_id
         with self._recovery_gate(), self.assertRaises(FailSafeError):
             rollback_operation(self.config_path, operation_id, dry_run=False)
         self.assertEqual(self.journals.load(operation_id).state, JournalState.RECOVERY_REQUIRED)
 
     def test_a_cloud_target_is_refused_for_the_global_state(self) -> None:
-        operation_id = self._interrupted("chats", _state(self.root.as_posix()), _state(self.root.as_posix(), order=["p-beta", "p-alpha"]))
+        operation_id = self._interrupted_state(
+            "chats", _state(self.root.as_posix()), _state(self.root.as_posix(), order=["p-beta", "p-alpha"]),
+        ).operation_id
         with self._recovery_gate(), self.assertRaises(ConfigError):
             rollback_operation(self.config_path, operation_id, target="cloud", dry_run=False)
         self.assertEqual(len(self.journals.non_terminal()), 1)

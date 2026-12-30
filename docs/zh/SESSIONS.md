@@ -34,6 +34,13 @@ codexsync -c config.toml sessions scan --source-machine desktop --target-machine
 
 ## 工作集
 
+在会话窗口中从镜像加载项目，展开项目或无项目分组即可选择单个对话。
+预览会在保存前显示数量和大小。选择项目也包含未来的对话，子线程随父对话选中。
+保存不同工作集后，窗口会清除旧扫描以便重新生成。
+
+使用 `sessions working-catalog --source-machine desktop --target-machine laptop --json`
+可只读列出同一目录。
+
 只需要一个项目的笔记本，不必把每个会话都带上：
 
 ```powershell
@@ -43,7 +50,7 @@ codexsync -c config.toml sessions scan --source-machine desktop --target-machine
 - `--project` 和 `--chat` 可以重复给出；`--scope-file` 读取之前保存的集合（文件不存在
   或不是已保存的集合时，扫描以退出码 `4` 停下，而不是丢掉这个集合）；
   `--save-scope` 把这次的集合按机器对保存在
-  `plans/sessions-scope-<从>-<到>.json` 中。
+  接收机器保存选择。更换发送方后选择仍然有效。旧的机器对文件只有在选择一致时才会使用。
 - 一个项目意味着它的全部对话 —— 固定的、按路径找到的，或者靠某条 `[[path_mappings]]`
   规则连上的 —— 以及它们派生出的子线程，包括在选定集合之后才在另一台机器上出现的对话。
 - **云端镜像始终接收全部会话**，因此备份永远不会变成残缺的。工作集只收窄写入 `.codex`

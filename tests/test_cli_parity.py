@@ -321,7 +321,8 @@ class WorkingCatalogConsoleTests(_Console):
                                         "--target-machine", "laptop", "--json")
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(output)["projects"][0]["project_id"], "p")
-        self.assertEqual(build.call_args.kwargs, {"source_machine": "desktop", "target_machine": "laptop"})
+        self.assertEqual(build.call_args.kwargs, {"source_machine": "desktop", "target_machine": "laptop",
+                                                 "with_titles": True})
 
 
 if __name__ == "__main__":

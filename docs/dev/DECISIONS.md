@@ -1056,6 +1056,10 @@ What was decided:
   decides, and two answers that disagree at equal length are ambiguous, never
   a pick. Whether paths differ by case follows the machine's system (macOS
   writes POSIX paths but ignores case), not the look of the path.
+  CS-581 refinement: for the same prefix depth, a project placement confirmed
+  on the receiving machine takes precedence over a general rule. Two equally
+  specific confirmed placements that disagree remain ambiguous. A deeper
+  prefix still takes precedence over either kind of rule.
 - **Another system's path is never written as it is.** With no rule, a root
   from the other kind of system is `UNPLACED` (`NO_PLACE_HERE`): not added, no
   binding to it, listed by `projects places` and the window with a suggestion

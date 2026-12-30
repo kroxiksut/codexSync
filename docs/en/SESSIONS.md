@@ -41,6 +41,15 @@ thread names or record contents: a conflict is addressed by its id alone.
 
 ## Working set
 
+In the Sessions window, load projects from the mirror, expand a project or
+the no-project group to select individual chats, and use Preview selection
+to count chats and bytes before saving. Selecting a project includes future
+chats and spawned threads follow their parent. Saving a different set clears
+the displayed scan so it can be rebuilt.
+
+List the same catalogue without writing with
+`sessions working-catalog --source-machine desktop --target-machine laptop --json`.
+
 A laptop that needs only one project does not have to take every session with it:
 
 ```powershell
@@ -50,7 +59,7 @@ codexsync -c config.toml sessions scan --source-machine desktop --target-machine
 - `--project` and `--chat` may be repeated; `--scope-file` reads a set saved
   earlier (a file that is missing or is not a saved set stops the scan with exit
   code `4` instead of dropping the set); `--save-scope` remembers this one for
-  the pair of machines in `plans/sessions-scope-<from>-<to>.json`.
+  the receiving machine. The choice survives a change of sender. Older pair files are used only when their choices agree.
 - A project means all of its chats — pinned, found by path, or connected by a
   `[[path_mappings]]` rule — and the sub-threads they spawned, including chats
   that appeared on the other machine after the set was chosen.

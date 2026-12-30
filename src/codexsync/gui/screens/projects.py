@@ -440,6 +440,8 @@ class ProjectsScreen(Screen):
             self.show_widget(self.files_tree)
         elif target == "places":
             self.show_widget(self.places_table)
+        elif target == "visibility":
+            self.show_widget(self.show_hidden_projects)
         elif target == "removals":
             # Sent here by a sync that found a removal: the button is the request.
             self.show_widget(self.removals_table)

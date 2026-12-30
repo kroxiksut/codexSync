@@ -175,6 +175,47 @@ class PageCatalogTests(_Sandbox):
 
 
 class PagePlanTests(_Sandbox):
+    def test_complementary_fragments_cannot_prove_a_common_history(self) -> None:
+        self.write(self.local, BASE_REL, _base(5))
+        self.write(self.cloud, PAGE_REL, _page(3))
+        plan = self.plan(layout_id=SAME_PATH_LAYOUT_ID)
+        self.assertFalse(plan.writable_items)
+
+    def test_a_page_with_two_possible_bases_is_not_attached_to_the_peers_history(self) -> None:
+        self.write(self.local, BASE_REL, _base(5))
+        self.write(self.local, f"sessions/2026/09/27/{BASE_NAME}", _base(5).replace(b"turn 5", b"alternate"))
+        self.write(self.local, PAGE_REL, _page(3))
+        self.write(self.cloud, BASE_REL, _base(5))
+        plan = self.plan(conflict_rule="local")
+        self.assertFalse(plan.writable_items)
+
+    def test_a_page_cannot_be_sent_without_the_diverged_base_it_continues(self) -> None:
+        self.write(self.local, BASE_REL, _base(5))
+        self.write(self.cloud, BASE_REL, _base(5).replace(b"turn 5", b"cloud turn"))
+        self.write(self.local, PAGE_REL, _page(3))
+
+        # A local placement refusal leaves the two bases different. Neither
+        # publishing just the page nor replacing only its base is safe.
+        plan = self.plan(conflict_rule="remote")
+        self.assertFalse(plan.writable_items)
+        placements = ThreadPlacements(PlacementStatus.AVAILABLE, {CHAT: BASE_REL})
+        plan = self.plan(conflict_rule="remote", placements=placements, direction="to_local")
+        self.assertFalse(plan.writable_items)
+        # Keeping this machine's complete history can send both parts.
+        plan = self.plan(conflict_rule="local")
+        self.assertEqual(len(plan.writable_items), 2)
+        self.assertTrue(all(item.action is TransferAction.FAST_FORWARD_REMOTE for item in plan.items))
+
+    def test_newest_turn_per_file_would_mix_two_histories_even_with_a_catalogue(self) -> None:
+        self.write(self.local, BASE_REL, _base(5))
+        self.write(self.cloud, BASE_REL, _base(5).replace(b"T10:00:05", b"T12:00:05"))
+        self.write(self.local, PAGE_REL, _page(3).replace(b"T10:00:03", b"T12:00:03"))
+        self.write(self.cloud, PAGE_REL, _page(3))
+        placements = ThreadPlacements(PlacementStatus.AVAILABLE, {CHAT: BASE_REL})
+        plan = self.plan(conflict_rule="newer", placements=placements)
+        self.assertFalse(plan.writable_items)
+        self.assertTrue(any(item.action is TransferAction.BLOCKED_CONFLICT for item in plan.items))
+
     def test_a_grown_first_file_and_a_new_page_are_carried_not_a_conflict(self) -> None:
         # The observed case: the mirror holds the first file as it was; here it
         # grew and a page followed.

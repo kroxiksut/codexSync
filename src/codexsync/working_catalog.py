@@ -14,7 +14,7 @@ from .session_catalog import SessionCatalog, SessionState
 
 def published_directory(
     mirror: Path, publication: Publication, catalog: SessionCatalog, *, target: str,
-    rules: list, max_line_bytes: int,
+    rules: list, max_line_bytes: int, with_titles: bool = False,
 ) -> ChatDirectory:
     """Associate mirrored sessions with one machine's published projects."""
     projects = {
@@ -28,7 +28,7 @@ def published_directory(
     }
     # An explicit projectless choice must not become a path-derived association.
     directory = directory_from_catalog(
-        mirror, projects, assignments, publication.schema_id, catalog=catalog, with_titles=False,
+        mirror, projects, assignments, publication.schema_id, catalog=catalog, with_titles=with_titles,
         rules=rules, source_machine=publication.machine, target_machine=target, max_line_bytes=max_line_bytes,
     )
     projectless = set(publication.projectless)

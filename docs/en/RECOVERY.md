@@ -138,9 +138,14 @@ codexsync -c config.toml recover rollback <operation-id> --apply
   root. It is needed only for a `restore` whose backup was written before sides
   were recorded; such a backup from a `sync` is refused — restore it by hand
   with `restore --from`.
-- The global state (after `chats move`, `repair-projects apply`, `project-move
-  apply` or a Guardian restore) goes back through the same careful write as the
-  original: verified backup of the current file, validation, process check.
+- To roll back a global state change, codexSync checks the state folder,
+  `.codex-global-state.json` and the backup against the fingerprint recorded
+  before the write. If they differ, or an older journal lacks this fingerprint,
+  rollback stops. Compare both versions manually before using `recover resume`.
+  This command closes the journal and leaves the current file in place.
+- If the restore committed but the original journal could not be closed,
+  codexSync refuses to repeat the restore. Check the files, then use
+  `recover resume` on the original journal.
 - A `sessions apply` is not rolled back: use `resume`, then scan and apply again.
   A transfer only ever extends a history or keeps the branch it replaced in a
   conflict bundle, so re-running it loses nothing.
@@ -153,9 +158,10 @@ codexsync -c config.toml recover rollback <operation-id> --apply
 - If the backup the journal names is gone (removed by retention, possibly by
   another machine sharing the backup folder), the rollback is refused: what was
   replaced can no longer be proven. `resume` still closes the journal.
-- A journal that never reached its commit phase, or a backup with no committed
-  manifest, proves nothing was replaced — both are recorded before the first
-  replace — so there is nothing to undo and the journal is simply closed.
+- If the operation stopped before `COMMITTING`, no file was replaced. Once the
+  lock is free, rollback checks the journal again and closes it. After
+  `COMMITTING`, a backup may have lost its manifest after files were replaced.
+  Rollback leaves the journal open if it cannot verify the required backup.
 - Only one writing command works on one Codex folder at a time, whatever its
   kind; a second one stops with exit code `5` instead of interleaving its writes.
 

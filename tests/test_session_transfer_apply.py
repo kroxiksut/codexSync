@@ -583,7 +583,7 @@ class SessionTransferApplyTests(unittest.TestCase):
         self.assertGreaterEqual(maximum, 2)
 
     def test_serial_commit_does_not_rehash_cloud_payloads_before_record_readback(self) -> None:
-        self._branch(self.local_dir, "s1", ["one"])
+        local = self._branch(self.local_dir, "s1", ["one"])
         self._branch(self.cloud_dir, "s1", ["one", "two"])
         plan = self._plan()
         from codexsync import sync_engine
@@ -608,7 +608,10 @@ class SessionTransferApplyTests(unittest.TestCase):
             sync_engine, "_sha256_file", new=digest,
         ):
             self.assertEqual(self._apply(plan), 1)
-        self.assertEqual(commit_hashes, [])
+        # The destination must still match its verified backup, including
+        # same-size edits with a preserved timestamp. The cloud source is
+        # checked by the separate record read-back.
+        self.assertEqual(commit_hashes, [local])
 
     def test_failed_deferred_verification_counts_the_file_already_replaced(self) -> None:
         local = self._branch(self.local_dir, "s1", ["one"])

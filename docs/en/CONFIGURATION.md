@@ -111,8 +111,9 @@ does not read them. See [Projects and chats](PROJECTS.md).
 A rule here is only needed for what codexSync cannot learn: where a project
 is on this machine is asked once and remembered in the shared workspace for
 every direction — see [on another operating system](PROJECTS.md#on-another-operating-system).
-Those answers and this section are one set of rules; two that disagree about
-the same folder are reported, never picked between.
+Those answers and this section are one set of rules. The deepest matching
+prefix wins. At the same depth, a project placement confirmed on this machine
+outranks a general rule. Conflicting rules of equal specificity are reported.
 
 ## `[process_detection]`
 

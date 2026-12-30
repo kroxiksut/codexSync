@@ -47,6 +47,7 @@ from .preflight_observations import (
 from .safety_gate import OperationKind, ProcessState, SafetyDecision
 from .session_catalog import (
     RECORD_FORMAT_UNSUPPORTED,
+    UNREADABLE_HISTORY_BASE,
     SessionCatalog,
     SessionState,
     latest_page,
@@ -623,6 +624,48 @@ def _check_session_format(
     return PreflightCheckResult("session_format", "PASS", message, (sides,))
 
 
+@dataclass(frozen=True, slots=True)
+class SessionVisibility:
+    """Catalogue path observations. These do not prove what the Codex UI opens."""
+
+    status: PlacementStatus
+    chats: int = 0
+    unlisted: int = 0
+    elsewhere: int = 0
+    older_pages: int = 0
+    unknown_paths: int = 0
+    unresolved_files: int = 0
+
+    @property
+    def needs_attention(self) -> bool:
+        return self.status is not PlacementStatus.AVAILABLE or bool(
+            self.unlisted or self.elsewhere or self.older_pages or self.unknown_paths or self.unresolved_files
+        )
+
+
+def session_visibility(catalog: SessionCatalog, placements) -> SessionVisibility:
+    if placements.status is not PlacementStatus.AVAILABLE:
+        return SessionVisibility(placements.status)
+    chats, unlisted, elsewhere = visibility_counts(catalog, placements)
+    latest = latest_page([item for item in catalog.descriptors if item.session_id and item.state in {
+        SessionState.ACTIVE, SessionState.ARCHIVED,
+    }])
+    unknown = sum(1 for session_id in latest if placements.knows(session_id)
+                  and placements.placement_of(session_id) is None)
+    # A row naming the only surviving continuation places that file but
+    # cannot establish the history that it continues (CS-591).
+    beginnings = {item.session_id for item in catalog.valid
+                  if item.page is None and UNREADABLE_HISTORY_BASE not in item.codes}
+    unresolved = sum(
+        item.state in {SessionState.INVALID, SessionState.AMBIGUOUS}
+        or UNREADABLE_HISTORY_BASE in item.codes
+        or (item.page is not None and item.session_id not in beginnings)
+        for item in catalog.descriptors
+    )
+    return SessionVisibility(placements.status, chats, unlisted, elsewhere,
+                             older_catalogue_pages(catalog, placements), unknown, unresolved)
+
+
 def _check_session_visibility(local_dir: Path, catalog: SessionCatalog, *, sqlite_observation=None) -> PreflightCheckResult:
     """How many chat files here Codex's own catalogue does not list.
 
@@ -646,17 +689,12 @@ def _check_session_visibility(local_dir: Path, catalog: SessionCatalog, *, sqlit
             f"Thread catalogue unreadable ({codes}); visibility not checked",
             (_part("session_visibility.unreadable", codes=codes),),
         )
-    chats, unlisted, elsewhere = visibility_counts(catalog, placements)
-    latest = latest_page([item for item in catalog.descriptors if item.session_id and item.state in {
-        SessionState.ACTIVE, SessionState.ARCHIVED,
-    }])
-    unknown = sum(1 for session_id in latest if placements.knows(session_id)
-                  and placements.placement_of(session_id) is None)
-    unresolved = sum(item.state in {SessionState.INVALID, SessionState.AMBIGUOUS} for item in catalog.descriptors)
-    older = older_catalogue_pages(catalog, placements)
+    summary = session_visibility(catalog, placements)
+    chats, unlisted, elsewhere = summary.chats, summary.unlisted, summary.elsewhere
+    unknown, unresolved, older = summary.unknown_paths, summary.unresolved_files, summary.older_pages
     detail = (f"chats={chats} not_listed={unlisted} listed_at_another_path={elsewhere} "
               f"listed_at_older_page={older} unknown_path={unknown} unresolved_files={unresolved}")
-    if unlisted or elsewhere or unknown or unresolved:
+    if summary.needs_attention:
         parts = []
         if unlisted or elsewhere:
             parts.append(_part("session_visibility.hidden", count=chats, unlisted=unlisted, elsewhere=elsewhere))
@@ -709,7 +747,8 @@ def older_catalogue_pages(catalog: SessionCatalog, placements) -> int:
     latest = latest_page(files)
     older = set()
     for item in files:
-        if item.page_start >= latest[item.session_id].page_start:
+        # latest_page distinguishes the initial file from a page at zero.
+        if item.page == latest[item.session_id].page:
             continue
         path = placements.placement_of(item.session_id)
         if path is not None and logical_relative_path(path) == logical_relative_path(item.relative_path):

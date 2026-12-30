@@ -1,7 +1,7 @@
 """Host-independent path mapping between named personal machines."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import re
 
@@ -18,6 +18,9 @@ class PathMappingRule:
     source_prefix: str
     target_prefix: str
     case_sensitive: bool | None = None
+    #: A confirmed place on the receiving machine outranks a general rule
+    #: for the same source prefix. Rules for deeper roots remain more specific.
+    confirmed_here: bool = field(default=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +41,7 @@ def apply_path_mapping(
     if not source_machine or not target_machine or "unknown-machine" in {source_machine, target_machine}:
         raise PathMappingError("Machine ids are required for path mapping")
     source = _parse(source_path)
-    matches: list[tuple[int, PathMappingRule, tuple[str, ...], str]] = []
+    matches: list[tuple[tuple[int, bool], PathMappingRule, tuple[str, ...]]] = []
     for rule in rules:
         if rule.source_machine != source_machine or rule.target_machine != target_machine:
             continue
@@ -47,15 +50,19 @@ def apply_path_mapping(
             continue
         sensitive = rule.case_sensitive if rule.case_sensitive is not None else prefix[0] == "posix"
         if _prefix(source[1], prefix[1], sensitive):
-            matches.append((len(prefix[1]), rule, source[1][len(prefix[1]):], source[0]))
+            depth = len(prefix[1])
+            matches.append(((depth, rule.confirmed_here), rule, source[1][depth:]))
     if not matches:
         raise PathMappingError("NO_MAPPING")
     specificity = max(item[0] for item in matches)
     candidates = [item for item in matches if item[0] == specificity]
     rendered: list[tuple[PathMappingRule, str]] = []
-    for _, rule, suffix, _ in candidates:
+    for _, rule, suffix in candidates:
         target = _parse(rule.target_prefix)
-        combined = _render(target[0], target[1] + suffix)
+        parts = target[1] + suffix
+        if target[0] != "posix":
+            _validate_windows_target(target[0], parts)
+        combined = _render(target[0], parts)
         rendered.append((rule, combined))
     unique_targets = {value.casefold() if _parse(value)[0] != "posix" else value for _, value in rendered}
     if len(unique_targets) != 1:
@@ -75,6 +82,8 @@ def mapping_digest(rules: list[PathMappingRule]) -> str:
     for rule in sorted(rules, key=lambda item: item.rule_id):
         digest.update(repr(rule).encode("utf-8"))
         digest.update(b"\0")
+        if rule.confirmed_here:
+            digest.update(b"confirmed_here\0")
     return digest.hexdigest()
 
 
@@ -87,9 +96,14 @@ def path_flavor(value: str) -> str | None:
 
 
 def _parse(value: str) -> tuple[str, tuple[str, ...]]:
-    raw = value.strip()
+    raw = value.lstrip()
     if not raw:
         raise PathMappingError("Path prefix must not be empty")
+    namespace = raw[:8].replace("/", "\\").casefold()
+    if namespace == "\\\\?\\unc\\":
+        raw = "\\\\" + raw[8:]
+    elif namespace.startswith("\\\\?\\"):
+        raw = raw[4:]
     if raw.startswith(("\\\\", "//")):
         flavor = "unc"
         stripped = raw.lstrip("/\\")
@@ -107,6 +121,8 @@ def _parse(value: str) -> tuple[str, tuple[str, ...]]:
         raise PathMappingError("Only absolute Windows, UNC, or POSIX paths are supported")
     if any(part in {".", ".."} for part in parts):
         raise PathMappingError("Path traversal is not allowed in mappings")
+    if any("\0" in part for part in parts):
+        raise PathMappingError("Path components cannot contain null bytes")
     return flavor, parts
 
 
@@ -117,6 +133,20 @@ def _prefix(path: tuple[str, ...], prefix: tuple[str, ...], sensitive: bool) -> 
     if sensitive:
         return left == prefix
     return tuple(item.casefold() for item in left) == tuple(item.casefold() for item in prefix)
+
+
+_WINDOWS_RESERVED = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.IGNORECASE)
+
+
+def _validate_windows_target(flavor: str, parts: tuple[str, ...]) -> None:
+    # A slash inside one POSIX name must not create another path component
+    # on Windows. Trimming trailing dots/spaces similarly changes its name.
+    for part in parts[1 if flavor == "windows" else 0:]:
+        if part.endswith((".", " ")) or any(char in '<>:"/\\|?*' or ord(char) < 32 for char in part):
+            raise PathMappingError("A path component does not have a safe Windows spelling")
+    for part in parts[1 if flavor == "windows" else 2:]:
+        if _WINDOWS_RESERVED.fullmatch(part.split(".", 1)[0].rstrip(" ")):
+            raise PathMappingError("A path component is a reserved Windows name")
 
 
 def _render(flavor: str, parts: tuple[str, ...]) -> str:

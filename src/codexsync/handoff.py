@@ -54,6 +54,8 @@ from .fs_replace import replace_with_retry
 LOG = logging.getLogger(__name__)
 
 HANDOFF_FORMAT = "codexsync-handoff-v1"
+PUBLICATION_HANDOFF_FORMAT = "codexsync-handoff-v2"
+PUBLICATION_KINDS = frozenset({"projects", "chat_names", "project_files"})
 
 #: Codex was seen running on this machine and it has not handed off since.
 STATE_WORKING = "working"
@@ -94,10 +96,12 @@ class HandoffRecord:
     #: SHA-256 of a cloud-relative path -> what that file held at the handoff.
     files: dict[str, FileMark] = field(default_factory=dict)
     producer_version: str = PRODUCER_VERSION
+    #: Exact independently published metadata files belonging to this machine.
+    publications: dict[str, FileMark] = field(default_factory=dict)
 
     def to_json(self) -> dict[str, Any]:
         body = {
-            "format": HANDOFF_FORMAT,
+            "format": PUBLICATION_HANDOFF_FORMAT if self.publications else HANDOFF_FORMAT,
             "machine": self.machine,
             "state": self.state,
             "state_since_utc": self.state_since_utc,
@@ -110,8 +114,27 @@ class HandoffRecord:
                 for key, mark in sorted(self.files.items())
             },
             "producer_version": self.producer_version,
+            **({"publications": {
+                key: {"size": mark.size, "sha256": mark.sha256}
+                for key, mark in sorted(self.publications.items())
+            }} if self.publications else {}),
         }
         return {**body, "entry_digest": _digest(body)}
+
+
+@dataclass(frozen=True, slots=True)
+class SourceSnapshot:
+    """Last publication seen here. The other machine may have newer local work.
+
+    The working flag is the watcher's last report. Counts are files in a
+    delivery check for this publication, or unknown if it was not checked.
+    """
+
+    machine: str
+    handed_off_at_utc: str | None
+    working: bool
+    missing: int | None
+    differing: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +174,27 @@ class Board:
     def working_elsewhere(self, machine: str) -> list[HandoffRecord]:
         """Other machines that were working and have not handed off since."""
         return [record for record in self.others(machine) if record.state == STATE_WORKING]
+
+    def source_snapshots(
+        self, machine: str, deliveries: Iterable[Delivery] = (),
+    ) -> tuple[SourceSnapshot, ...]:
+        """Report peers individually. Unreadable records stay in ``unreadable``.
+
+        A load-only sync or a new working report changes the state timestamp
+        without publishing anything. Only a handoff has a publication date.
+        """
+        checks = {(item.machine, item.handoff_id): item for item in deliveries if item.handoff_id}
+        snapshots = []
+        for record in self.others(machine):
+            check = checks.get((record.machine, record.handoff_id))
+            snapshots.append(SourceSnapshot(
+                machine=record.machine,
+                handed_off_at_utc=(record.handoff_id and record.handed_off_at_utc) or None,
+                working=record.state == STATE_WORKING,
+                missing=check.missing if check else None,
+                differing=check.differing if check else None,
+            ))
+        return tuple(snapshots)
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,7 +250,7 @@ def record_path(root: Path, machine: str) -> Path:
 def _parse(raw: Any, *, expected_machine: str) -> HandoffRecord:
     if not isinstance(raw, dict):
         raise HandoffError("not a JSON object")
-    if raw.get("format") != HANDOFF_FORMAT:
+    if raw.get("format") not in (HANDOFF_FORMAT, PUBLICATION_HANDOFF_FORMAT):
         raise HandoffError(f"unknown format {raw.get('format')!r}")
     declared = raw.get("entry_digest")
     body = {key: value for key, value in raw.items() if key != "entry_digest"}
@@ -223,6 +267,19 @@ def _parse(raw: Any, *, expected_machine: str) -> HandoffRecord:
     if state not in STATES:
         raise HandoffError(f"unknown state {state!r}")
     try:
+        publications = {}
+        if body["format"] == PUBLICATION_HANDOFF_FORMAT:
+            values = body.get("publications")
+            if not isinstance(values, dict) or not values or not set(values) <= PUBLICATION_KINDS:
+                raise HandoffError("invalid publication receipt")
+            for key, value in values.items():
+                size, sha = value["size"], value["sha256"]
+                if (type(size) is not int or size < 0 or not isinstance(sha, str)
+                        or len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha)):
+                    raise HandoffError("invalid publication fingerprint")
+                publications[key] = FileMark(size, sha)
+        elif "publications" in body:
+            raise HandoffError("a v1 handoff cannot carry publication receipts")
         accepted = {str(k): str(v) for k, v in dict(body.get("accepted") or {}).items()}
         files = {
             str(key): FileMark(int(value["size"]), str(value["sha256"]))
@@ -241,6 +298,7 @@ def _parse(raw: Any, *, expected_machine: str) -> HandoffRecord:
             accepted=accepted,
             files=files,
             producer_version=str(body.get("producer_version", "")),
+            publications=publications,
         )
     except (KeyError, TypeError, ValueError) as exc:
         if isinstance(exc, HandoffError):
@@ -259,9 +317,11 @@ def read_board(root: Path) -> Board:
     except OSError as exc:
         return Board({}, {str(root): str(exc)})
     for entry in entries:
-        if entry.suffix != ".json" or entry.name.startswith(".") or not entry.is_file():
+        if entry.suffix != ".json" or entry.name.startswith("."):
             continue
         try:
+            if not stat.S_ISREG(entry.stat().st_mode):
+                continue
             raw = json.loads(entry.read_text(encoding="utf-8"))
             records[entry.stem] = _parse(raw, expected_machine=entry.stem)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, HandoffError) as exc:
@@ -308,9 +368,11 @@ def _read_own(
     name = record_path(root, machine).name
     board = read_board(root)
     pauses = iter(OWN_READ_PAUSES)
-    while name in board.unreadable:
+    while name in board.unreadable or str(root) in board.unreadable:
         pause = next(pauses, None)
         if pause is None:
+            if str(root) in board.unreadable:
+                raise HandoffError(f"could not read the handoff folder {root}: {board.unreadable[str(root)]}")
             raise HandoffError(
                 f"this machine's handoff file {record_path(root, machine)} cannot be read "
                 f"({board.unreadable[name]}); it is not rewritten from nothing. If it stays so, "
@@ -332,7 +394,7 @@ def mark_working(
         return own
     record = HandoffRecord(
         machine, STATE_WORKING, now(), own.handoff_id, own.generation, own.handed_off_at_utc,
-        dict(own.accepted), dict(own.files),
+        dict(own.accepted), dict(own.files), own.producer_version, dict(own.publications),
     )
     write_record(root, record)
     return record
@@ -345,6 +407,7 @@ def record_handoff(
     files: dict[str, FileMark],
     taken: Iterable[HandoffRecord],
     new_handoff: bool = True,
+    publications: dict[str, FileMark] | None = None,
     now: Callable[[], str] = now_utc,
     sleep: Callable[[float], None] | None = None,
 ) -> HandoffRecord:
@@ -377,6 +440,7 @@ def record_handoff(
         handed_off_at_utc=handed_off_at,
         accepted=accepted,
         files=kept_files,
+        publications=dict(publications or {}) if new_handoff else dict(own.publications if own else {}),
     )
     write_record(root, record)
     return record
@@ -512,7 +576,9 @@ def superseded_by(record: HandoffRecord, pending: Iterable[HandoffRecord]) -> Ha
     for other in pending:
         if other.machine == record.machine or not other.handoff_id:
             continue
-        if other.accepted.get(record.machine) == record.handoff_id and set(record.files) <= set(other.files):
+        if (other.accepted.get(record.machine) == record.handoff_id
+                and set(record.files) <= set(other.files)
+                and set(record.publications) <= set(other.publications)):
             return other
     return None
 
@@ -526,7 +592,10 @@ def awaiting_delivery(pending: Sequence[HandoffRecord]) -> list[HandoffRecord]:
     return [record for record in pending if superseded_by(record, pending) is None]
 
 
-def delivery(record: HandoffRecord, current: dict[str, FileMark]) -> Delivery:
+def delivery(
+    record: HandoffRecord, current: dict[str, FileMark],
+    publications: dict[str, FileMark] | None = None,
+) -> Delivery:
     """Whether the cloud copy here holds everything ``record`` handed off.
 
     Extra files are fine -- they belong to someone else's later work; a file
@@ -540,7 +609,13 @@ def delivery(record: HandoffRecord, current: dict[str, FileMark]) -> Delivery:
             missing += 1
         elif seen != mark:
             differing += 1
-    return Delivery(record.machine, record.handoff_id, len(record.files), missing, differing)
+    for key, mark in record.publications.items():
+        seen = (publications or {}).get(key)
+        if seen is None:
+            missing += 1
+        elif seen != mark:
+            differing += 1
+    return Delivery(record.machine, record.handoff_id, len(record.files) + len(record.publications), missing, differing)
 
 
 __all__ = [
@@ -551,6 +626,7 @@ __all__ = [
     "HANDOFF_FORMAT",
     "HandoffError",
     "HandoffRecord",
+    "SourceSnapshot",
     "STATE_HANDED_OFF",
     "STATE_WORKING",
     "awaiting_delivery",

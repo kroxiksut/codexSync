@@ -369,16 +369,20 @@ def _is_supported_snapshot(path: Path) -> bool:
 def _backup_manifest_path(snapshot: Path) -> Path:
     return snapshot.with_name(snapshot.name + ".manifest.json")
 
-def _verify_backup_snapshot(snapshot: Path, *, allow_legacy_snapshot: bool) -> None:
+def _verify_backup_snapshot(
+    snapshot: Path, *, allow_legacy_snapshot: bool,
+) -> dict[str, tuple[str, int, str | None]] | None:
+    """Return the manifest whose payload verified, or None for an allowed legacy backup."""
     manifest_path = _backup_manifest_path(snapshot)
     if not manifest_path.is_file():
         if allow_legacy_snapshot:
-            return
+            return None
         raise ConfigError("Backup snapshot has no committed codexSync manifest", code="BACKUP_UNTRUSTED")
-    entries = _read_backup_manifest_entries(snapshot)
+    entries = _parse_backup_manifest(snapshot)
     actual = _snapshot_hash_inventory(snapshot)
-    if actual != entries:
+    if actual != {rel: (sha, size) for rel, (sha, size, _side) in entries.items()}:
         raise ConfigError("Backup snapshot contents do not match its committed manifest", code="BACKUP_UNTRUSTED")
+    return entries
 
 
 def _read_backup_manifest_entries(snapshot: Path) -> dict[str, tuple[str, int]]:

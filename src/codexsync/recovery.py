@@ -7,12 +7,11 @@ dead end: every later ``sync``/``restore``/``repair-projects apply`` fails and
 the only remedy is deleting the journal by hand.  This module provides the two
 supported exits.
 
-Both rely on two ordering guarantees. ``SyncEngine.execute`` (and
+Both rely on the same ordering guarantee. ``SyncEngine.execute`` (and
 ``app.commit_global_state``) moves the journal to ``COMMITTING`` before the
 first destination is replaced, so a journal still ``PREPARED`` or
-``BACKED_UP`` proves nothing was. And the complete backup set is written and
-``BackupManager.finalize`` stamps its ``codexsync-backup-v1`` manifest *before*
-that first replace, so a snapshot without a manifest proves the same.
+``BACKED_UP`` proves nothing was. Once the commit started, a missing
+manifest may have been lost after the first replace.
 
 A snapshot the journal names but that is *gone* proves nothing (CS-294): the
 backup directory may be shared with another machine whose retention removed
@@ -52,19 +51,22 @@ from .guardian_schema import validate_global_state_references
 from .models import AppConfig, DeleteAction, DestinationPrecondition, SyncPlan
 from .mutation_journal import (
     BEFORE_COMMIT,
+    GLOBAL_STATE_FAMILIES,
     TERMINAL,
     JournalState,
     JournalStore,
     MutationJournal,
+    _plain_name,
+    global_state_guard,
     owned_by,
     rollback_roots_id,
+    snapshot_belongs_to,
 )
 from .operation_lock import OperationLock
 from .restore import (
     _backup_manifest_path,
     _build_restore_plan_from_snapshot,
     _is_supported_snapshot,
-    _parse_backup_manifest,
     _verify_backup_snapshot,
     execute_restore_plan,
     read_backup_manifest_sides,
@@ -220,7 +222,7 @@ def _describe_journal(store: JournalStore, path: Path, backup_root: Path, machin
     if journal is not None and journal.operation_id == operation_id:
         terminal = journal.state in TERMINAL
         own = owned_by(journal, machine)
-        refusal = None if terminal else _rollback_refusal(journal, backup_root, own=own)
+        refusal = None if terminal else _rollback_refusal(journal, backup_root, store, own=own)
         return JournalInfo(
             operation_id=operation_id,
             family=journal.family,
@@ -281,10 +283,6 @@ def _salvage_journal_fields(path: Path) -> dict:
 def _snapshot_presence(backup_root: Path, snapshot_name: str | None) -> bool | None:
     if snapshot_name is None:
         return None
-    # A name with a separator can only come from a damaged or edited journal and
-    # never names a snapshot inside the backup directory, so it is not followed.
-    if "/" in snapshot_name or "\\" in snapshot_name or snapshot_name in {".", ".."}:
-        return False
     return _locate_snapshot(backup_root, snapshot_name) is not None
 
 
@@ -330,21 +328,26 @@ def resume_operation(config_path: Path, operation_id: str, *, dry_run: bool) -> 
             would=RecoveryAction.RETRY_ALLOWED, snapshot_kept=kept,
         )
 
-    # Close under the machine's lock, as rollback does (CS-461): a run that
-    # still holds it may yet move this journal.
-    store = JournalStore(cfg.paths.temp_dir)
-    with OperationLock(
-        cfg.paths.temp_dir, state_root=locate_local_state_dir(cfg), machine_id=machine,
-        family="recover", reentrant=True,
-    ):
-        if store.load(journal.operation_id) != journal:
-            raise FailSafeError(f"Operation {journal.operation_id} changed while the resume was prepared", code="STATE_CHANGED_RETRY")
-        _close(store, journal)
+    _close_unchanged(cfg, journal, gate, OperationKind.RECOVER_RESUME)
     return RecoveryOutcome(
         journal.operation_id, journal.family, journal.state.value,
         RecoveryAction.RETRY_ALLOWED, journal.backup_snapshot, 0, detail,
         snapshot_kept=kept,
     )
+
+
+def _close_unchanged(cfg: AppConfig, journal: MutationJournal, gate, operation: OperationKind) -> None:
+    """Even a journal-only recovery can race the run that still owns it."""
+    store = JournalStore(cfg.paths.temp_dir)
+    with OperationLock(
+        cfg.paths.temp_dir, state_root=locate_local_state_dir(cfg),
+        machine_id=cfg.identity.machine_id or platform.node(),
+        family="recover", reentrant=True,
+    ):
+        gate.require(operation, final=True)
+        if store.load(journal.operation_id) != journal:
+            raise FailSafeError(f"Operation {journal.operation_id} changed during recovery", code="STATE_CHANGED_RETRY")
+        _close(store, journal)
 
 
 def rollback_operation(
@@ -394,40 +397,35 @@ def rollback_operation(
             "cannot be proven. Inspect the backup directory and use `restore --from <snapshot>` "
             "explicitly, or `recover resume` to retry the command."
         )
+    store = JournalStore(cfg.paths.temp_dir)
     if journal.rollback_files is not None:
+        if refusal := _prior_rollback_or_wrong_snapshot(journal, store):
+            raise FailSafeError(refusal)
         return rollback_applied_files(cfg, journal, gate, target=target, dry_run=dry_run)
     gate.require(OperationKind.RECOVER_ROLLBACK)
-    store = JournalStore(cfg.paths.temp_dir)
-
     if journal.state in _BEFORE_COMMIT:
         # COMMITTING is recorded before the first replace, so a journal that
         # never reached it proves every destination is untouched.
-        return _no_op_rollback(
-            store, journal, dry_run,
-            "The operation never entered its commit phase, so no destination was replaced.",
-        )
+        return _no_op_rollback(cfg, journal, gate, dry_run)
     if _rollback_receipt_missing(journal):
         raise FailSafeError(_MISSING_ROLLBACK_RECEIPT, code="ROLLBACK_RECEIPT_MISSING")
-    refusal = _rollback_refusal(journal, cfg.paths.backup_dir, own=True)
+    refusal = _rollback_refusal(journal, cfg.paths.backup_dir, store, own=True)
     if refusal is not None:
         raise FailSafeError(f"Operation {journal.operation_id} cannot be rolled back: {refusal}")
     snapshot = _locate_snapshot(cfg.paths.backup_dir, journal.backup_snapshot)
     if snapshot is None:  # _rollback_refusal proved it is there; re-checked, never assumed
         raise FailSafeError(f"Backup snapshot {journal.backup_snapshot} is not in the backup directory", code="ROLLBACK_SNAPSHOT_MISSING", params={"snapshot": journal.backup_snapshot})
-    if not _backup_manifest_path(snapshot).is_file():
-        # finalize() runs before the first replace, so an unstamped snapshot
-        # means no destination was replaced.
-        return _no_op_rollback(
-            store, journal, dry_run,
-            "The backup snapshot carries no committed manifest, so no destination was replaced.",
-        )
-
-    _verify_backup_snapshot(snapshot, allow_legacy_snapshot=False)
+    entries = _verified_rollback_entries(snapshot)
     local_root = locate_local_state_dir(cfg)
-    if journal.family in _GLOBAL_STATE_FAMILIES:
-        rollback: _Rollback = _plan_global_state_rollback(snapshot, local_root, target)
+    if journal.family in GLOBAL_STATE_FAMILIES or journal.global_state_guard is not None:
+        if set(entries) != {_GLOBAL_STATE_FILE} or entries[_GLOBAL_STATE_FILE][2] not in (None, "local"):
+            raise FailSafeError("The verified snapshot does not match the global state")
+        global_state = _plan_global_state_rollback(snapshot, local_root, target, guard=journal.global_state_guard)
+        if hashlib.sha256(global_state.candidate).hexdigest() != entries[_GLOBAL_STATE_FILE][0]:
+            raise FailSafeError("The global state backup changed after verification", code="STATE_CHANGED_RETRY")
+        rollback: _Rollback = global_state
     else:
-        rollback = _plan_file_rollback(cfg, journal, snapshot, local_root, target)
+        rollback = _plan_file_rollback(cfg, journal, snapshot, local_root, target, entries)
     try:
         if dry_run:
             return RecoveryOutcome(
@@ -468,12 +466,24 @@ def rollback_operation(
 
 #: Journal states that prove the commit phase was never entered.
 _BEFORE_COMMIT = BEFORE_COMMIT
-#: Families whose only write is `.codex-global-state.json`, through
-#: `app.commit_global_state`; they are rolled back through it too.
-_GLOBAL_STATE_FAMILIES = frozenset({"repair", "chats", "guardian-restore", "project-move", "project-sync"})
 #: Families whose files are rolled back through the restore envelope.
 _FILE_FAMILIES = frozenset({"sync", "restore"})
 _GLOBAL_STATE_FILE = ".codex-global-state.json"
+
+
+def _verified_rollback_entries(snapshot: Path) -> dict[str, tuple[str, int, str | None]]:
+    """Keep the hashes and sides together from verification through staging."""
+    entries = _verify_backup_snapshot(snapshot, allow_legacy_snapshot=False)
+    if not entries:
+        raise FailSafeError("An empty backup cannot prove what was replaced")
+    return entries
+
+
+def _rollback_destination(identity, digest: str | None) -> DestinationPrecondition:
+    if identity is None:
+        return DestinationPrecondition(False)
+    device, inode, size, mtime_ns = identity
+    return DestinationPrecondition(True, mtime_ns, size, device, inode, raw_sha256=digest)
 
 
 def _require_receipt_parent(path: Path, parent: Path, actual: tuple[int, int], expected: tuple[int, int]) -> None:
@@ -536,10 +546,7 @@ def rollback_applied_files(cfg, journal, gate, *, target, dry_run) -> RecoveryOu
         if target is not None and any(f.side != target for f in files):
             raise ConfigError("The selected side does not match the files this sync changed")
         snapshot = _locate_snapshot(cfg.paths.backup_dir, journal.backup_snapshot)
-        entries = {}
-        if snapshot is not None:
-            _verify_backup_snapshot(snapshot, allow_legacy_snapshot=False)
-            entries = _parse_backup_manifest(snapshot)
+        entries = _verified_rollback_entries(snapshot) if snapshot is not None else {}
         roots = {"local": local, "cloud": cfg.paths.cloud_root_dir}
         restore = {}
         deletions = []
@@ -565,8 +572,7 @@ def rollback_applied_files(cfg, journal, gate, *, target, dry_run) -> RecoveryOu
             if current_hash != file.installed_sha256 or identity != file.installed_identity:
                 raise FailSafeError("A destination changed since the sync wrote it; rollback stopped",
                                     code="STATE_CHANGED_RETRY")
-            expected = (DestinationPrecondition(True, identity[3], identity[2], identity[0], identity[1])
-                        if identity is not None else DestinationPrecondition(False))
+            expected = _rollback_destination(identity, current_hash)
             if entry:
                 restore[rel] = (side, root, before_hash, expected)
             else:
@@ -618,8 +624,12 @@ def rollback_applied_files(cfg, journal, gate, *, target, dry_run) -> RecoveryOu
 
 
 _MISSING_ROLLBACK_RECEIPT = (
-    "The private staged sync was interrupted without a rollback receipt. Its backup does not identify "
-    "newly published files. Inspect the affected folders before using recover resume."
+    "The sync was interrupted without a rollback receipt. Its backup cannot identify the files "
+    "installed by the sync. Inspect the affected folders before using recover resume."
+)
+_MISSING_GLOBAL_STATE_GUARD = (
+    "This older journal cannot prove which global state it installed. "
+    "Compare .codex-global-state.json with the backup manually before using `recover resume`."
 )
 _PUBLIC_FILE_ROLLBACK_UNSAFE = (
     "Rolling back this private staged sync would delete a newly published file. "
@@ -629,10 +639,21 @@ _PUBLIC_FILE_ROLLBACK_UNSAFE = (
 
 
 def _rollback_receipt_missing(journal: MutationJournal) -> bool:
-    return journal.requires_rollback_receipt and journal.rollback_files is None and journal.state not in _BEFORE_COMMIT
+    expected = journal.requires_rollback_receipt or (journal.family == "sync" and journal.rollback_roots is not None)
+    return expected and journal.rollback_files is None and journal.state not in _BEFORE_COMMIT
 
 
-def _rollback_refusal(journal: MutationJournal, backup_root: Path, *, own: bool) -> str | None:
+def _prior_rollback_or_wrong_snapshot(journal: MutationJournal, store: JournalStore) -> str | None:
+    if journal.state in _BEFORE_COMMIT:
+        return None
+    if journal.machine_id and not snapshot_belongs_to(journal.backup_snapshot, journal.machine_id):
+        return "the snapshot name does not match the machine recorded in this journal"
+    if store.has_committed_rollback(journal.operation_id):
+        return "the rollback already committed. Inspect the files and use `recover resume` to close the journal"
+    return None
+
+
+def _rollback_refusal(journal: MutationJournal, backup_root: Path, store: JournalStore, *, own: bool) -> str | None:
     """Why rollback would refuse this non-terminal journal, cheaply; ``None`` if it would not.
 
     Shared by the listing (``can_rollback``) and ``rollback_operation`` so a
@@ -646,6 +667,8 @@ def _rollback_refusal(journal: MutationJournal, backup_root: Path, *, own: bool)
         )
     if journal.backup_snapshot is None:
         return "no backup snapshot is recorded"
+    if refusal := _prior_rollback_or_wrong_snapshot(journal, store):
+        return refusal
     if journal.requires_rollback_receipt and journal.rollback_files and any(
         not file.existed for file in journal.rollback_files
     ):
@@ -654,6 +677,8 @@ def _rollback_refusal(journal: MutationJournal, backup_root: Path, *, own: bool)
         return None
     if journal.state in _BEFORE_COMMIT:
         return None
+    if journal.family in GLOBAL_STATE_FAMILIES and journal.global_state_guard is None:
+        return _MISSING_GLOBAL_STATE_GUARD
     if _rollback_receipt_missing(journal):
         return _MISSING_ROLLBACK_RECEIPT
     if journal.family == "sessions":
@@ -666,7 +691,7 @@ def _rollback_refusal(journal: MutationJournal, backup_root: Path, *, own: bool)
             "a session transfer is not rolled back; use `recover resume`, then `sessions scan` "
             "and `sessions apply` re-plan from what is on disk"
         )
-    if journal.family not in _GLOBAL_STATE_FAMILIES | _FILE_FAMILIES:
+    if journal.family not in GLOBAL_STATE_FAMILIES | _FILE_FAMILIES:
         return f"rollback of a {journal.family!r} operation is not supported; use `recover resume`"
     snapshot = _locate_snapshot(backup_root, journal.backup_snapshot)
     if snapshot is None:
@@ -678,12 +703,17 @@ def _rollback_refusal(journal: MutationJournal, backup_root: Path, *, own: bool)
             "resume` and check the result"
         )
     if not _backup_manifest_path(snapshot).is_file():
-        return None
+        return (
+            "the backup manifest is missing. Files may already have been replaced. "
+            "Locate the manifest or inspect the affected files before using `recover resume`"
+        )
     try:
         sides = read_backup_manifest_sides(snapshot)
     except ConfigError as exc:
         return f"its backup snapshot cannot be read: {exc}"
-    if journal.family in _GLOBAL_STATE_FAMILIES:
+    if not sides:
+        return "an empty backup cannot prove what was replaced"
+    if journal.family in GLOBAL_STATE_FAMILIES or journal.global_state_guard is not None:
         if set(sides) != {_GLOBAL_STATE_FILE} or sides[_GLOBAL_STATE_FILE] not in (None, "local"):
             return "its backup snapshot holds something other than the global state it replaced"
         return None
@@ -742,12 +772,14 @@ def _plan_file_rollback(
     snapshot: Path,
     local_root: Path,
     target: str | None,
+    entries: dict[str, tuple[str, int, str | None]],
 ) -> _FileRollback:
-    sides = read_backup_manifest_sides(snapshot)
+    sides = {rel: side for rel, (_, _, side) in entries.items()}
     recorded = {side for side in sides.values() if side is not None}
     if any(side is None for side in sides.values()):
-        # Only a `restore` gets here (see `_rollback_refusal`): its snapshot
-        # holds the one side it wrote, and the caller names which.
+        if journal.family != "restore":
+            raise FailSafeError("The verified backup does not identify the side of every file")
+        # A restore snapshot holds a single side, which the caller names.
         if target is None:
             raise ConfigError(
                 f"Snapshot {snapshot.name} does not record which side its files came from; "
@@ -764,7 +796,9 @@ def _plan_file_rollback(
     roots = {"local": local_root, "cloud": cfg.paths.cloud_root_dir}
 
     def destination(rel: str) -> tuple[str, Path]:
-        side = sides.get(rel) or target
+        if rel not in sides or not _is_plain_copy_candidate(rel):
+            raise FailSafeError("The verified backup does not cover a restorable file")
+        side = sides[rel] or target
         if side not in roots:
             raise ConfigError(f"Snapshot entry has no restorable side: {rel}")
         return side, roots[side]
@@ -779,14 +813,24 @@ def _plan_file_rollback(
         exclude_globs=[],
         temp_root=cfg.paths.temp_dir,
     )
-    if plan.action_count != len(sides):
-        if staging is not None:
-            shutil.rmtree(staging, ignore_errors=True)
-        raise FailSafeError(
-            f"Snapshot {snapshot.name} records {len(sides)} file(s) but {plan.action_count} would be "
-            "restored; nothing was changed"
-        )
-    return _FileRollback(plan, staging)
+    rollback = _FileRollback(plan, staging)
+    try:
+        if plan.action_count != len(sides):
+            raise FailSafeError(
+                f"Snapshot {snapshot.name} records {len(sides)} file(s) but {plan.action_count} would be "
+                "restored; nothing was changed"
+            )
+        for actions in (plan.to_cloud, plan.to_local):
+            for index, action in enumerate(actions):
+                identity, digest = _rollback_file_state(action.dst, None)
+                actions[index] = replace(
+                    action, expected_sha256=entries[action.relative_path][0],
+                    destination_precondition=_rollback_destination(identity, digest),
+                )
+        return rollback
+    except BaseException:
+        rollback.discard()
+        raise
 
 
 @dataclass
@@ -794,6 +838,7 @@ class _GlobalStateRollback(_Rollback):
     source: Path
     live: bytes
     candidate: bytes
+    guard: str | None = None
 
     def describe(self) -> str:
         return f"{_GLOBAL_STATE_FILE} to local"
@@ -805,6 +850,19 @@ class _GlobalStateRollback(_Rollback):
             raise FailSafeError(f"{_GLOBAL_STATE_FILE} cannot be read: {exc}") from exc
         if current != self.live:
             raise FailSafeError(f"{_GLOBAL_STATE_FILE} changed while the rollback was prepared; run it again", code="STATE_CHANGED_RETRY")
+        self.check_guard()
+
+    def check_guard(self) -> None:
+        if self.guard is None:
+            raise FailSafeError(_MISSING_GLOBAL_STATE_GUARD)
+        actual = global_state_guard(
+            self.source.parent, hashlib.sha256(self.candidate).hexdigest(), hashlib.sha256(self.live).hexdigest(),
+        )
+        if actual != self.guard:
+            raise FailSafeError(
+                "The global state, its directory or the backup changed after this operation. "
+                "Inspect both versions before using `recover resume`.", code="STATE_CHANGED_RETRY",
+            )
 
     def execute(self, cfg: AppConfig, gate, *, superseding: str) -> int:
         # `app` imports this module; the envelope is reached lazily.
@@ -824,7 +882,9 @@ class _GlobalStateRollback(_Rollback):
         return 1
 
 
-def _plan_global_state_rollback(snapshot: Path, local_root: Path, target: str | None) -> _GlobalStateRollback:
+def _plan_global_state_rollback(
+    snapshot: Path, local_root: Path, target: str | None, *, guard: str | None = None,
+) -> _GlobalStateRollback:
     """Prove the snapshot's global state can go back through `commit_global_state`.
 
     A restore would refuse the file as semantic-owned, and rightly: the global
@@ -869,7 +929,10 @@ def _plan_global_state_rollback(snapshot: Path, local_root: Path, target: str | 
             "The live global state holds projects in a format this version does not know; Codex changed "
             "its format since, so the old state is not written back"
         )
-    return _GlobalStateRollback(source, live, candidate)
+    rollback = _GlobalStateRollback(source, live, candidate, guard)
+    if guard is not None:
+        rollback.check_guard()
+    return rollback
 
 
 def _read_snapshot_member(snapshot: Path, relative: str) -> bytes:
@@ -896,7 +959,7 @@ def _load_recoverable(config_path: Path, operation_id: str):
 
 
 def _locate_snapshot(backup_root: Path, snapshot_name: str | None) -> Path | None:
-    if not snapshot_name:
+    if not snapshot_name or not _plain_name(snapshot_name):
         return None
     candidate = backup_root / snapshot_name
     if candidate.exists() and _is_supported_snapshot(candidate):
@@ -905,11 +968,12 @@ def _locate_snapshot(backup_root: Path, snapshot_name: str | None) -> Path | Non
 
 
 def _no_op_rollback(
-    store: JournalStore,
+    cfg: AppConfig,
     journal: MutationJournal,
+    gate,
     dry_run: bool,
-    reason: str,
 ) -> RecoveryOutcome:
+    reason = "The operation never entered its commit phase, so no destination was replaced."
     if dry_run:
         return RecoveryOutcome(
             journal.operation_id, journal.family, journal.state.value,
@@ -917,7 +981,7 @@ def _no_op_rollback(
             f"Dry-run: {reason} The journal would be closed.",
             would=RecoveryAction.NOTHING_TO_ROLL_BACK,
         )
-    _close(store, journal)
+    _close_unchanged(cfg, journal, gate, OperationKind.RECOVER_ROLLBACK)
     return RecoveryOutcome(
         journal.operation_id, journal.family, journal.state.value,
         RecoveryAction.NOTHING_TO_ROLL_BACK, journal.backup_snapshot, 0, reason,

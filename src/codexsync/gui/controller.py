@@ -591,11 +591,13 @@ class Controller:
         return run(lambda: build_working_set(
             self._config_path, projects=projects, chats=chats, progress=progress,
             source_machine=source_machine, target_machine=target_machine,
+            include_all_when_empty=True,
         ))
 
     def working_directory(self, *, source_machine: str, target_machine: str, progress=None) -> Outcome:
         return run(lambda: build_working_directory(
             self._config_path, source_machine=source_machine, target_machine=target_machine, progress=progress,
+            with_titles=True,
         ))
 
     def working_set(self, *, source_machine: str, target_machine: str) -> Outcome:

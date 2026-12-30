@@ -16,6 +16,69 @@ from codexsync.models import CopyAction, SyncPlan
 from codexsync.sync_engine import SyncEngine
 
 
+def test_same_size_and_timestamp_edit_after_backup_is_preserved(tmp_path):
+    import pytest
+    from codexsync.exceptions import FailSafeError
+
+    src, dst = tmp_path / "source", tmp_path / "notes.jsonl.gz"
+    src.write_bytes(b"new data")
+    dst.write_bytes(b"old data")
+    original = dst.stat()
+
+    def edit_after_backup():
+        dst.write_bytes(b"own edit")
+        os.utime(dst, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+    engine = SyncEngine(
+        backup_manager=BackupManager(tmp_path / "backups", "machine-a", 7, 0),
+        temp_dir=tmp_path / "temp", after_backup=edit_after_backup,
+        backup_before_overwrite=True, fail_on_unknown=True,
+    )
+    with pytest.raises(FailSafeError):
+        engine.execute(SyncPlan(to_local=[CopyAction(src, dst, dst.name)], to_cloud=[]), dry_run=False)
+    assert dst.read_bytes() == b"own edit"
+
+
+def test_same_size_and_timestamp_edit_is_not_deleted(tmp_path):
+    import pytest
+    from codexsync.exceptions import FailSafeError
+    from codexsync.models import DeleteAction
+
+    dst = tmp_path / "notes.jsonl.gz"
+    dst.write_bytes(b"old data")
+    original = dst.stat()
+
+    def edit_after_backup():
+        dst.write_bytes(b"own edit")
+        os.utime(dst, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+    engine = SyncEngine(
+        backup_manager=BackupManager(tmp_path / "backups", "machine-a", 7, 0, compression="zip"),
+        temp_dir=tmp_path / "temp", after_backup=edit_after_backup,
+        backup_before_overwrite=True, fail_on_unknown=True,
+    )
+    with pytest.raises(FailSafeError):
+        engine.execute(SyncPlan(deletions=[DeleteAction(dst, dst.name, "local")]), dry_run=False)
+    assert dst.read_bytes() == b"own edit"
+
+
+def test_raw_destination_precondition_does_not_decode_a_filename_as_a_session(tmp_path):
+    import hashlib
+    import pytest
+    from codexsync.exceptions import FailSafeError
+    from codexsync.models import DestinationPrecondition
+
+    src, dst = tmp_path / "source", tmp_path / "notes.jsonl.gz"
+    src.write_bytes(b"new data")
+    dst.write_bytes(b"old data")
+    expected = DestinationPrecondition(exists=True, raw_sha256=hashlib.sha256(b"different").hexdigest())
+    engine = SyncEngine(backup_manager=BackupManager(tmp_path / "backups", "machine-a"),
+                        temp_dir=tmp_path / "temp", backup_before_overwrite=True, fail_on_unknown=True)
+    with pytest.raises(FailSafeError):
+        engine.execute(SyncPlan(to_local=[CopyAction(src, dst, dst.name, destination_precondition=expected)]), dry_run=False)
+    assert dst.read_bytes() == b"old data"
+
+
 class SyncEngineTests(unittest.TestCase):
     def test_backup_before_overwrite(self) -> None:
         tmp_root = Path.cwd() / "test-sandbox"

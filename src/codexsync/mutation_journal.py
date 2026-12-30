@@ -51,6 +51,13 @@ _PRIVATE_WIRE_STATES = {
     JournalState.COMMITTING: "PRIVATE_SYNC_COMMITTING",
     JournalState.RECOVERY_REQUIRED: "PRIVATE_SYNC_RECOVERY_REQUIRED",
 }
+# A reader that predates the global state guard must also refuse a snapshot-only
+# rollback. Once closed these journals have the same format as older ones.
+_GLOBAL_WIRE_STATES = {
+    JournalState.COMMITTING: "GLOBAL_STATE_COMMITTING",
+    JournalState.RECOVERY_REQUIRED: "GLOBAL_STATE_RECOVERY_REQUIRED",
+}
+GLOBAL_STATE_FAMILIES = frozenset({"repair", "chats", "guardian-restore", "project-move", "project-sync"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,14 +94,22 @@ class AppliedFile:
                    tuple(parent) if parent is not None else None)
 
 
+def _root_identity(path: Path) -> tuple[str, int, int]:
+    canonical = path.resolve(strict=True)
+    info = canonical.stat()
+    return os.path.normcase(str(canonical)), info.st_dev, info.st_ino
+
+
 def rollback_roots_id(local: Path, cloud: Path) -> str:
     """Bind a retry to the same two directories without recording absolute paths."""
-    roots = []
-    for path in (local, cloud):
-        canonical = path.resolve(strict=True)
-        info = canonical.stat()
-        roots.append((os.path.normcase(str(canonical)), info.st_dev, info.st_ino))
+    roots = [_root_identity(local), _root_identity(cloud)]
     return hashlib.sha256(json.dumps(roots).encode("utf-8")).hexdigest()
+
+
+def global_state_guard(root: Path, original_sha256: str, installed_sha256: str) -> str:
+    """Bind a global state rollback to this directory and both versions."""
+    evidence = [_root_identity(root), original_sha256, installed_sha256]
+    return hashlib.sha256(json.dumps(evidence).encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +157,8 @@ class MutationJournal:
     #: A private staged sync can publish new files that are absent from its
     #: backup. The backup alone cannot prove a rollback after interruption.
     requires_rollback_receipt: bool = False
+    #: Persisted before replacing the global state, only while recovery is possible.
+    global_state_guard: str | None = None
 
 
 def snapshot_belongs_to(name: str | None, machine_id: str | None) -> bool:
@@ -224,6 +241,8 @@ class JournalStore:
         """
         if machine_id is not None:
             self.close_abandoned(machine_id)
+        if superseding is not None and self.has_committed_rollback(superseding):
+            raise FailSafeError("The rollback already committed. Inspect the files and use `recover resume`.")
         pending = [
             journal for journal in self.non_terminal()
             if superseding is None or journal.operation_id != superseding
@@ -308,6 +327,8 @@ class JournalStore:
         return closed
 
     def write(self, journal: MutationJournal) -> None:
+        if not _plain_name(journal.operation_id):
+            raise FailSafeError("Invalid mutation journal name")
         self.root.mkdir(parents=True, exist_ok=True)
         path = self.root / f"{journal.operation_id}.json"
         # A fresh name per write (CS-296). A fixed `<id>.tmp` opened with "x"
@@ -323,6 +344,10 @@ class JournalStore:
                     payload["state"] = _PRIVATE_WIRE_STATES.get(journal.state, journal.state.value)
                 else:
                     del payload["requires_rollback_receipt"]
+                if journal.global_state_guard is None:
+                    del payload["global_state_guard"]
+                else:
+                    payload["state"] = _GLOBAL_WIRE_STATES[journal.state]
                 json.dump(payload, handle, sort_keys=True)
                 handle.write("\n")
                 handle.flush()
@@ -347,6 +372,7 @@ class JournalStore:
         updated = replace(
             journal,
             state=state,
+            global_state_guard=None if state in TERMINAL else journal.global_state_guard,
             finished_at_utc=_now() if state in TERMINAL else journal.finished_at_utc,
             failure=type(failure).__name__ if failure is not None else journal.failure,
             failure_code=failure_code if failure is not None else journal.failure_code,
@@ -358,14 +384,24 @@ class JournalStore:
 
     def load(self, operation_id: str) -> MutationJournal:
         try:
+            if not _plain_name(operation_id):
+                raise ValueError("invalid mutation journal name")
             path = self.root / f"{operation_id}.json"
             raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("invalid mutation journal")
             receipt_required = raw.get("requires_rollback_receipt", False)
             if type(receipt_required) is not bool:
                 raise ValueError("invalid rollback receipt requirement")
             wire_state = raw["state"]
-            state = next((state for state, alias in _PRIVATE_WIRE_STATES.items() if alias == wire_state), None)
-            if state is not None:
+            guard = raw.get("global_state_guard")
+            state = next((key for key, alias in _PRIVATE_WIRE_STATES.items() if alias == wire_state), None)
+            if guard is not None:
+                state = next((key for key, alias in _GLOBAL_WIRE_STATES.items() if alias == wire_state), None)
+                if (state is None or receipt_required or raw["family"] not in GLOBAL_STATE_FAMILIES | {"restore"}
+                        or not isinstance(guard, str) or not re.fullmatch("[0-9a-f]{64}", guard)):
+                    raise ValueError("invalid global state journal")
+            elif state is not None:
                 if not receipt_required or raw["family"] != "sync":
                     raise ValueError("invalid private sync journal")
             else:
@@ -373,10 +409,14 @@ class JournalStore:
                 if receipt_required and state in _PRIVATE_WIRE_STATES:
                     raise ValueError("invalid private sync journal state")
             raw_files = raw.get("rollback_files")
-            if receipt_required and raw_files is not None and (
-                state is JournalState.COMMITTING or not isinstance(raw_files, list)
+            # Only a sync records completed writes, and the receipt first
+            # appears in RECOVERY_REQUIRED. An empty object or string would
+            # otherwise iterate like an empty list and undo nothing.
+            if raw_files is not None and (
+                raw["family"] != "sync" or state not in {JournalState.RECOVERY_REQUIRED, JournalState.FAILED}
+                or not isinstance(raw_files, list)
             ):
-                raise ValueError("invalid private rollback receipt")
+                raise ValueError("invalid sync rollback receipt")
             files = tuple(AppliedFile.read(row) for row in raw_files) if raw_files is not None else None
             if receipt_required and files is not None and any(
                 file.installed_sha256 is not None and file.installed_parent is None for file in files
@@ -402,9 +442,23 @@ class JournalStore:
                 superseding=_optional_str(raw.get("superseding")),
                 rollback_roots=_optional_str(raw.get("rollback_roots")),
                 requires_rollback_receipt=receipt_required,
+                global_state_guard=guard,
             )
         except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise FailSafeError("Mutation journal is missing or invalid") from exc
+
+    def has_committed_rollback(self, operation_id: str) -> bool:
+        """A child restore can commit before the parent journal can be closed."""
+        for path in self.root.glob("*.json"):
+            try:
+                child = self.load(path.stem)
+            except FailSafeError:
+                # The recovery listing still shows it. non_terminal blocks a write.
+                continue
+            if (child.family == "restore" and child.superseding == operation_id
+                    and child.state is JournalState.COMMITTED):
+                return True
+        return False
 
     def non_terminal(self) -> list[MutationJournal]:
         if not self.root.is_dir():

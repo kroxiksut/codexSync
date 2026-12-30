@@ -385,6 +385,9 @@ CANONICAL_PREFIX_REWRITE = "CANONICAL_PREFIX_REWRITE"
 #: An earlier part of a paged chat runs past where a later page starts, on
 #: either side: two continuations of one ordinal, so the chain is blocked (CS-439).
 PAGE_OVERLAP = "PAGE_OVERLAP"
+#: A choice for one part would attach a page to the other side's divergent
+#: history. Keep both histories until a single complete copy can be carried.
+PAGE_CHAIN_CONFLICT = "PAGE_CHAIN_CONFLICT"
 #: That history store exists but could not be read, so whether a replacement
 #: would be shown is unknown.
 IN_PLACE_HISTORY_UNKNOWN = "IN_PLACE_HISTORY_UNKNOWN"
@@ -813,6 +816,7 @@ def build_transfer_plan(
         volatile = True
 
     items: list[TransferItem] = []
+    parts_by_chat: dict[str, list[int]] = {}
     claimed_targets: dict[str, str] = {}
     agreed_states = agreed_states or {}
     # Copies the catalogue settled as no longer read (CS-348). They are not
@@ -847,6 +851,7 @@ def build_transfer_plan(
         if key in stale_duplicates:
             item = replace(item, codes=tuple(dict.fromkeys((*item.codes, STALE_DUPLICATE_BY_CATALOG))))
             codes.append(STALE_DUPLICATE_BY_CATALOG)
+        parts_by_chat.setdefault(session_id, []).append(len(items))
         items.append(item)
         # A one-sided item does not feed the plan's codes (its folder code
         # does, below): being on one side only is the normal case.
@@ -890,6 +895,9 @@ def build_transfer_plan(
             codes.append(WORKING_SET_MATCHES_NOTHING)
     if direction != "bidirectional":
         items = [_apply_direction(item, direction) for item in items]
+    for parts in parts_by_chat.values():
+        if len(parts) > 1 and _block_mixed_history(items, parts):
+            codes.append(PAGE_CHAIN_CONFLICT)
     # One-sided items do not feed the plan's codes, but a missing folder is
     # worth saying at plan level whichever kind of item it was found on.
     codes.extend(code for item in items for code in item.codes if code in _CWD_CODES)
@@ -905,6 +913,42 @@ def build_transfer_plan(
         direction,
     )
     return _with_plan_id(plan)
+
+
+def _block_mixed_history(items: list[TransferItem], parts: list[int]) -> bool:
+    """Keep a divergent paged chat together after placement, scope and direction.
+
+    Equal page ordinals do not establish equal histories. The latest base
+    and the latest continuation can belong to opposite branches. A withheld
+    base also cannot be combined with a page sent in the other direction.
+    """
+    changed = [index for index in parts if items[index].relation is not BranchRelation.IDENTICAL]
+    divergent = any(items[index].conflict_id or items[index].relation is BranchRelation.INVALID for index in changed)
+    # A base here and only the continuation there would invent a history
+    # neither machine held. A complete copy can still fill missing parts.
+    complete = all(items[index].local_sha256 for index in parts) or all(items[index].remote_sha256 for index in parts)
+    # Even an intact source cannot supply a chain if the placement check
+    # refuses one of its parts (for example an occupied initial path).
+    blocked = any(items[index].action.is_blocked for index in changed)
+    if not divergent and complete and not blocked:
+        return False
+    # None counts as a distinct direction: the part stays different on
+    # both machines. Sending all changed parts from one side remains safe.
+    if len({transfer_direction(items[index]) for index in changed}) <= 1:
+        return False
+    for index in changed:
+        item = items[index]
+        if item.action in {TransferAction.OUT_OF_SCOPE, TransferAction.HELD_BY_DIRECTION,
+                           TransferAction.BLOCKED_TARGET_COLLISION}:
+            continue
+        if item.action.is_blocked and not item.conflict_id:
+            # Keep the actual placement refusal on the part that caused it.
+            continue
+        action = TransferAction.BLOCKED_CONFLICT if item.conflict_id else TransferAction.BLOCKED_INVALID_BRANCH
+        items[index] = replace(
+            item, action=action, target_relative_path=None, codes=(*item.codes, PAGE_CHAIN_CONFLICT),
+        )
+    return True
 
 
 def _classify(

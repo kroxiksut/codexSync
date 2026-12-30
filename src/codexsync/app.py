@@ -65,7 +65,7 @@ from .config import require_guardian_identity
 from .exceptions import ChatDecisionsNeeded, ConfigError, ConflictError, FailSafeError, SafetyPreconditionError
 from .backup import BackupManager
 from .manifest import build_manifest, load_manifest, save_manifest
-from .mutation_journal import JournalState, JournalStore, MutationJournal
+from .mutation_journal import AppliedFile, JournalState, JournalStore, MutationJournal
 from .models import (
     DEFAULT_SCHEDULER_INTERVAL_SECONDS,
     MAX_HANDOFF_DELIVERY_WAIT_MINUTES,
@@ -103,8 +103,10 @@ from .project_sync import (
     RootMappingAmbiguous,
     RootNotPlaced,
     build_project_merge,
+    collapsing_project_roots,
     project_root_rules,
     publication_from_state,
+    _parse as _parse_project_publication,
     read_board as read_project_board,
     root_key,
     serialise_state,
@@ -147,8 +149,10 @@ from .program_file import frozen_program
 from .preflight import (
     PreflightCheckResult,
     PreflightReport,
+    SessionVisibility,
     print_preflight_report,
     run_preflight,
+    session_visibility,
 )
 from .repair_plan import RepairActionKind, RepairPlan, build_repair_plan, conflicting_bindings, load_repair_plan, save_repair_plan
 from .restore import BackupSnapshotInfo, RestoreResult, list_backup_snapshots, restore_from_backup
@@ -236,7 +240,7 @@ from .semantic_transfer import (
     source_coverage,
     transfer_direction,
 )
-from .semantic_store import SemanticStore
+from .semantic_store import SemanticRecord, SemanticStore
 from .jsonl_codec import JSONL_READ_ERRORS, JsonlCodec, codec_of, open_jsonl
 from .sqlite_audit import (
     PlacementStatus,
@@ -297,25 +301,31 @@ from .shared_read import read_shared
 from .stable_reader import SourceMissingError, SourceTooLargeError, SourceUnstableError, StableReader
 from .state_locator import locate_local_state_dir, locate_state_dirs
 from .sync_engine import SyncEngine
+from .sync_outcome import StageState, SyncAssessment, SyncFacts, assess_sync
 from .work_scheduler import WorkScheduler
 from .cancellation import CancellationState, CancellationToken, OperationCancelled, OperationRolledBack, RollbackRequested
-from .mutation_journal import rollback_roots_id
+from .mutation_journal import global_state_guard, rollback_roots_id
 from .handoff import (
     Board,
     Delivery,
+    FileMark,
     Fingerprinter,
     HandoffError,
     HandoffRecord,
+    SourceSnapshot,
+    STATE_HANDED_OFF,
     STATE_WORKING,
     awaiting_delivery,
     case_twin_message as handoff_case_twin_message,
     delivery,
     machine_key,
     mark_working,
+    path_key as handoff_path_key,
     read_board,
     record_handoff,
     record_path,
     wanted_keys as handoff_wanted_keys,
+    write_record as write_handoff_record,
 )
 from .notifications import Notifier, message as localized_message
 from .codex_closer import CloseOutcome, ask_codex_to_quit
@@ -863,8 +873,9 @@ def commit_global_state(
                 raise FailSafeError("Verified full backup could not be created")
             manager.finalize()
             journal = journals.transition(journal, JournalState.BACKED_UP)
+            guard = global_state_guard(state_root, original_sha256, hashlib.sha256(candidate).hexdigest())
             gate.require(operation, final=True)
-            journal = journals.transition(journal, JournalState.COMMITTING)
+            journal = journals.transition(replace(journal, global_state_guard=guard), JournalState.COMMITTING)
         except Exception as exc:
             _close_journal_after_failure(journals, journal, exc)
             raise
@@ -891,11 +902,19 @@ def commit_global_state(
             require_safe_to_replace()
             replace_with_retry(temp, source, before_retry=require_safe_to_replace)
             replaced = True
-            post = validate_global_state_references(source.read_bytes())
+            installed = source.read_bytes()
+            if installed != candidate:
+                raise FailSafeError(f"{family} state changed after replacement; inspect recovery")
+            post = validate_global_state_references(installed)
             if post.status not in {ValidationStatus.PASS, ValidationStatus.PASS_WITH_WARNING}:
                 raise FailSafeError(f"{family} post-validation failed")
+            if _hash_file(source) != hashlib.sha256(candidate).hexdigest():
+                raise FailSafeError(f"{family} state changed during validation; inspect recovery")
             journal = journals.transition(journal, JournalState.COMMITTED)
-            manager.prune()
+            try:
+                manager.prune()
+            except Exception:
+                LOG.exception("%s committed; old backups were not pruned", family)
             return action_count
         except Exception as exc:
             temp.unlink(missing_ok=True)
@@ -908,12 +927,23 @@ def commit_global_state(
             journal = journals.transition(journal, JournalState.RECOVERY_REQUIRED, failure=exc)
             if replaced:
                 try:
-                    gate.require(operation, final=True)
+                    def require_rollback_safe() -> None:
+                        gate.require(operation, final=True)
+                        if _hash_file(source) != hashlib.sha256(candidate).hexdigest():
+                            raise FailSafeError("State changed after replacement; refusing to overwrite the later edit")
+                        if _hash_file(backup_path) != original_sha256:
+                            raise FailSafeError("The verified backup changed; refusing rollback")
+
+                    require_rollback_safe()
                     rollback = source.with_name(f".{source.name}.{uuid.uuid4().hex}.rollback.tmp")
-                    shutil.copy2(backup_path, rollback)
-                    replace_with_retry(
-                        rollback, source, before_retry=lambda: gate.require(operation, final=True)
-                    )
+                    try:
+                        shutil.copy2(backup_path, rollback)
+                        if _hash_file(rollback) != original_sha256:
+                            raise FailSafeError("Rollback staging verification failed")
+                        require_rollback_safe()
+                        replace_with_retry(rollback, source, before_retry=require_rollback_safe)
+                    finally:
+                        rollback.unlink(missing_ok=True)
                     if hashlib.sha256(source.read_bytes()).hexdigest() != hashlib.sha256(original).hexdigest():
                         raise FailSafeError("Rollback verification failed")
                     journal = journals.transition(journal, JournalState.FAILED)
@@ -971,6 +1001,7 @@ def build_working_set(
     source_machine: str | None = None,
     target_machine: str | None = None,
     progress: ProgressCallback | None = None,
+    include_all_when_empty: bool = False,
 ) -> SessionScope:
     """Expand chosen projects and chats into the sessions they cover. Reads only.
 
@@ -982,15 +1013,18 @@ def build_working_set(
     directory = build_working_directory(config_path, source_machine=source_machine,
                                         target_machine=target_machine, progress=progress)
     cfg = load_config(config_path)
+    # An empty stored choice means every chat. Only the explicit preview asks
+    # for its expansion, so saving the empty choice remains a cheap operation.
     return build_session_scope(
         directory, projects=projects, chats=chats,
         placements=read_thread_placements(locate_local_state_dir(cfg)),
+        include_all=include_all_when_empty and not projects and not chats,
     )
 
 
 def build_working_directory(
     config_path: Path, *, source_machine: str | None = None, target_machine: str | None = None,
-    progress: ProgressCallback | None = None,
+    progress: ProgressCallback | None = None, with_titles: bool = False,
 ) -> ChatDirectory:
     """Read the local, mirrored and published catalogue used by a working set."""
     cfg = load_config(config_path)
@@ -1016,7 +1050,7 @@ def build_working_directory(
     except FileNotFoundError:
         # A new installation can have no project state yet. Session files and
         # publications still provide a read-only working catalogue.
-        directory = directory_from_catalog(local, {}, {}, "electron-v2", with_titles=False,
+        directory = directory_from_catalog(local, {}, {}, "electron-v2", with_titles=with_titles,
                                            max_line_bytes=cfg.semantic.max_jsonl_line_bytes, progress=progress)
     else:
         directory = scan_chats(config_path, source_machine=source_machine, target_machine=target, progress=progress)
@@ -1032,11 +1066,11 @@ def build_working_directory(
     for publication in publications:
         peers.append(published_directory(
             mirror, publication, catalog, target=target, rules=rules,
-            max_line_bytes=cfg.semantic.max_jsonl_line_bytes,
+            max_line_bytes=cfg.semantic.max_jsonl_line_bytes, with_titles=with_titles,
         ))
     if not publications:
         peers.append(directory_from_catalog(
-            mirror, directory.projects, {}, directory.schema_id, catalog=catalog, with_titles=False,
+            mirror, directory.projects, {}, directory.schema_id, catalog=catalog, with_titles=with_titles,
             rules=rules, source_machine=source_machine, target_machine=target,
             max_line_bytes=cfg.semantic.max_jsonl_line_bytes,
         ))
@@ -1187,6 +1221,10 @@ class ProjectsNotCarried(FailSafeError):
     """This machine's project list cannot be merged: no global state, or an unknown shape."""
 
 
+class _NoProjectState(ProjectsNotCarried):
+    """The profile has no global state to carry."""
+
+
 def _coordination_dir(cfg: AppConfig) -> Path:
     """The folder of files machines coordinate through: beside the sync manifest.
 
@@ -1285,6 +1323,48 @@ def _folder_exists(root: str) -> bool:
         return False
 
 
+def _project_receipt_path(cfg: AppConfig, machine: str) -> Path:
+    return cfg.paths.temp_dir / "handoff" / "project-receipts" / f"{machine_key(machine)}.json"
+
+
+def _receipt_digest(body: dict) -> str:
+    return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def _read_project_receipt(cfg: AppConfig, machine: str, source: Path):
+    """Resolve a local project-merge intent against the actual state before using it."""
+    path = _project_receipt_path(cfg, machine)
+    if not path.exists():
+        return None
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+        declared = body.pop("digest")
+        if declared != _receipt_digest(body) or body["roots"] != rollback_roots_id(
+            locate_local_state_dir(cfg), cfg.paths.cloud_root_dir
+        ):
+            raise ValueError("receipt does not match these directories")
+        if "after" in body:
+            current = hashlib.sha256(source.read_bytes()).hexdigest()
+            if current == body["after"]:
+                raw = body["next"]
+            elif current == body["before"]:
+                raw = body["previous"]
+            else:
+                raise ValueError("state changed after an interrupted project merge")
+        else:
+            raw = body["publication"]
+        return _parse_project_publication(raw, expected_machine=machine) if raw else None
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise FailSafeError(f"Cannot verify the local project receipt at {path}: {exc}") from exc
+
+
+def _save_project_receipt(cfg: AppConfig, machine: str, publication: dict | None, **intent) -> None:
+    path = _project_receipt_path(cfg, machine)
+    body = {"roots": rollback_roots_id(locate_local_state_dir(cfg), cfg.paths.cloud_root_dir)}
+    body.update(intent if intent else {"publication": publication})
+    write_json_atomically(path, {**body, "digest": _receipt_digest(body)})
+
+
 def sync_projects(
     config_path: Path,
     *,
@@ -1294,6 +1374,7 @@ def sync_projects(
     origin: str | None = None,
     planned_here: bool = False,
     parse_cache: SessionParseCache | None = None,
+    publish: bool = True,
 ) -> ProjectSyncResult:
     """Preview or carry other machines' project lists into this one (CS-333).
 
@@ -1321,11 +1402,15 @@ def sync_projects(
     board = read_project_board(root)
     for name, reason in sorted(board.unreadable.items()):
         LOG.warning("project list %s is not believed: %s", name, reason)
-    pending = board.pending(machine)
     source = local_dir / ".codex-global-state.json"
     if not source.is_file():
-        raise ProjectsNotCarried(f"No Codex global state at {source}; there is no project list to merge into")
+        raise _NoProjectState(f"No Codex global state at {source}; there is no project list to merge into")
     original = _read_live_state(source, config_path)
+    receipt = _read_project_receipt(cfg, machine, source)
+    own = receipt or _own_list(board, machine)
+    accepted = {**(board.own(machine).accepted if board.own(machine) else {}),
+                **(receipt.accepted if receipt else {})}
+    pending = [item for item in board.others(machine) if accepted.get(item.machine) != item.publication_id]
     places = read_places(places_root(cfg))
     for name, reason in sorted(places.unreadable.items()):
         LOG.warning("folder places %s are not believed: %s", name, reason)
@@ -1337,7 +1422,7 @@ def sync_projects(
             taken_before=[item for item in board.others(machine) if item.machine not in pending_machines],
             skipped=places.skipped_here(machine),
             chats=_chat_folders(local_dir, cfg, parse_cache), native=_native_here,
-            own=_own_list(board, machine), removed_projects=cfg.sync.removed_projects,
+            own=own, removed_projects=cfg.sync.removed_projects,
         )
     except ProjectSyncUnsupported as exc:
         raise ProjectsNotCarried(f"Projects cannot be carried: {exc}") from exc
@@ -1379,8 +1464,18 @@ def sync_projects(
         return result
 
     written = 0
+    candidate = serialise_state(state) if plan.writes else original
+    next_publication = publication_from_state(
+        json.loads(candidate.decode("utf-8-sig")), machine, accepted={**accepted, **plan.taken},
+        removed=plan.removals, followed=plan.followed, section_waiting=plan.section_waiting,
+    )
+    previous = receipt.to_json() if receipt else None
+    needs_receipt = bool(plan.taken or plan.writes or receipt)
+    if needs_receipt:
+        _save_project_receipt(cfg, machine, None, before=hashlib.sha256(original).hexdigest(),
+                              after=hashlib.sha256(candidate).hexdigest(), previous=previous,
+                              next=next_publication.to_json())
     if plan.writes:
-        candidate = serialise_state(state)
         report = validate_global_state_references(candidate)
         if report.status not in {ValidationStatus.PASS, ValidationStatus.PASS_WITH_WARNING}:
             raise FailSafeError("The merged project list would leave the global state invalid; nothing was written")
@@ -1401,7 +1496,12 @@ def sync_projects(
             len(plan.added), len(plan.placed), "changed" if plan.pins_changed else "kept",
             "changed" if plan.order_changed else "kept", plan.bindings_written, plan.bound_by_folder,
         )
-    published = _publish_projects(root, board, machine, source, plan)
+    if needs_receipt:
+        _save_project_receipt(cfg, machine, next_publication.to_json())
+    published = _publish_projects(root, board, machine, source, plan, cfg=cfg,
+                                  receipt=next_publication if needs_receipt else None) if publish else False
+    if publish and needs_receipt:
+        _project_receipt_path(cfg, machine).unlink(missing_ok=True)
     return replace(result, written=written, published=published)
 
 
@@ -1507,6 +1607,9 @@ def project_places(config_path: Path) -> PlacesReport:
     known_here = [root for roots in here_roots.values() for root in roots if _folder_exists(root)]
     known_here += [place.here for place in places.own(machine).places]
     skipped = places.skipped_here(machine)
+    collisions = {project_id for _, project_id in collapsing_project_roots(
+        board.others(machine), map_root, skipped=frozenset(skipped.difference(local)),
+    )}
     # A root another machine publishes for a project already here: the merge
     # takes a root carried as it is to be that project (D-034).
     published: dict[str, set[str]] = {}
@@ -1555,6 +1658,8 @@ def project_places(config_path: Path) -> PlacesReport:
                         status = _project_folder_status(here)
                 except RootMappingAmbiguous:
                     status = PlaceStatus.AMBIGUOUS
+            if project_id in collisions and (project_id not in local or status is not PlaceStatus.HERE):
+                status = PlaceStatus.AMBIGUOUS
             suggestions: tuple[str, ...] = ()
             if status in {PlaceStatus.UNPLACED, PlaceStatus.MISSING_HERE} and there:
                 suggestions = suggest_here(there[0], known_here)
@@ -1968,6 +2073,7 @@ def sync_chat_names(
     gate: SafetyGate | None = None,
     origin: str | None = None,
     planned_here: bool = False,
+    publish: bool = True,
 ) -> ChatNamesResult:
     """Preview, or set other machines' chat names here and publish this one's.
 
@@ -2027,7 +2133,7 @@ def sync_chat_names(
         )
         written = len(plan.changes)
         LOG.info("chat names: %d set from other machines, %d kept as named here", written, plan.kept)
-    return replace(result, written=written, published=_publish_chat_names(root, machine, local_dir))
+    return replace(result, written=written, published=_publish_chat_names(root, machine, local_dir, cfg=cfg) if publish else False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2108,7 +2214,7 @@ def follow_chat_archive(
     return replace(result, written=len(plan.changes))
 
 
-def _publish_chat_names(root: Path, machine: str, local_dir: Path) -> bool:
+def _publish_chat_names(root: Path, machine: str, local_dir: Path, *, cfg: AppConfig | None = None) -> bool:
     """Rewrite this machine's names file when what it shows differs from it."""
     names = read_thread_names(local_dir)
     if names.status is not PlacementStatus.AVAILABLE:
@@ -2119,6 +2225,8 @@ def _publish_chat_names(root: Path, machine: str, local_dir: Path) -> bool:
     own = read_names_board(root).publications.get(machine)
     if own is not None and own.content_id == publication.content_id:
         return False
+    if cfg is not None:
+        _remember_handoff_owed(_handoff_owed_marker(cfg, machine), required=True)
     write_names_publication(root, publication)
     return True
 
@@ -2281,6 +2389,7 @@ def check_project_files(
         # Rewritten only when what it says changed: it sits in the cloud
         # folder and lists every file of every plain project.
         if own is None or own.body()["projects"] != publication.body()["projects"]:
+            _remember_handoff_owed(_handoff_owed_marker(cfg, machine), required=True)
             write_files_publication(root, publication)
             published = True
     return ProjectFilesReport(machine, tuple(items), published, tuple(sorted(board.unreadable)))
@@ -2390,18 +2499,23 @@ def _write_codex_catalogue(
         return manager.snapshot_name
 
 
-def _publish_projects(root: Path, board, machine: str, source: Path, plan: ProjectMergePlan) -> bool:
+def _publish_projects(root: Path, board, machine: str, source: Path, plan: ProjectMergePlan | None,
+                      *, receipt=None, cfg: AppConfig | None = None) -> bool:
     """Rewrite this machine's project list from the state as it now is.
 
     Written only when something in it differs, so an unchanged machine does
     not make every other one see a "new" list.
     """
     state = json.loads(source.read_bytes().decode("utf-8-sig"))
-    own = board.own(machine)
-    accepted = {**(own.accepted if own is not None else {}), **plan.taken}
+    own = _own_list(board, machine)
+    accepted = {**(own.accepted if own is not None else {}),
+                **(receipt.accepted if receipt else {}), **(plan.taken if plan else {})}
+    metadata = receipt or own
     publication = publication_from_state(
-        state, machine, accepted=accepted, removed=plan.removals, followed=plan.followed,
-        section_waiting=plan.section_waiting,
+        state, machine, accepted=accepted,
+        removed=plan.removals if plan else (metadata.removed if metadata else ()),
+        followed=plan.followed if plan else (metadata.followed if metadata else ()),
+        section_waiting=plan.section_waiting if plan else (metadata.section_waiting if metadata else ()),
     )
     if (
         own is not None and own.publication_id == publication.publication_id
@@ -2409,6 +2523,8 @@ def _publish_projects(root: Path, board, machine: str, source: Path, plan: Proje
         and _removal_state(own) == _removal_state(publication)
     ):
         return False
+    if cfg is not None:
+        _remember_handoff_owed(_handoff_owed_marker(cfg, machine), required=True)
     write_publication(root, publication)
     LOG.info("published this machine's project list (%d project(s)) to %s", len(publication.projects), root)
     return True
@@ -2526,6 +2642,7 @@ def decide_project_removal(config_path: Path, project: str, *, everywhere: bool)
     else:
         kept = tuple(item for item in removed if item is not chosen)
     assert own is not None
+    _remember_handoff_owed(_handoff_owed_marker(cfg, machine), required=True)
     write_publication(root, replace(own, removed=kept, published_at_utc=_utc_now_text()))
     LOG.info(
         "project %s: removed here %s", chosen.name or chosen.project_id,
@@ -2875,6 +2992,7 @@ def apply_session_transfer(
     phase_progress: ProgressCallback | None = None,
     event_progress: ProgressEventCallback | None = None,
     parse_cache: SessionParseCache | None = None,
+    _on_verified: Callable[[MutationJournal, Sequence[AppliedFile]], None] | None = None,
 ) -> int:
     """Apply one exact session transfer plan with Codex closed.
 
@@ -3020,6 +3138,7 @@ def apply_session_transfer(
             # Deferring that read avoids opening every cloud file twice in the
             # serial commit loop while the journal remains COMMITTING.
             verify_destination_after_replace=False,
+            record_applied=_on_verified is not None,
         )
         try:
             engine.execute(copies, dry_run=False)
@@ -3027,6 +3146,8 @@ def apply_session_transfer(
                 cfg, plan, local_dir, cloud_dir,
                 scheduler=scheduler, phase_progress=phase_progress,
             )
+            if _on_verified is not None:
+                _on_verified(current[0], engine.applied_files)
             current[0] = journals.transition(current[0], JournalState.COMMITTED)
         except Exception as exc:
             failure = (
@@ -3103,7 +3224,7 @@ def apply_session_transfer(
         # After COMMITTED nothing fails the run (CS-513); an error here used to
         # attempt COMMITTED -> FAILED and report a finished transfer as failed.
         try:
-            _record_semantic_manifest(cfg, plan, local_by_hash, remote_by_hash)
+            _record_semantic_manifest(cfg, plan, local_by_hash, remote_by_hash, scheduler=scheduler)
         except Exception:
             LOG.exception("semantic manifest not recorded; the next transfer records it")
         try:
@@ -3338,7 +3459,8 @@ def _bundle_resolved_conflicts(
 
 
 def _record_semantic_manifest(
-    cfg: AppConfig, plan: TransferPlan, local_by_hash: dict, remote_by_hash: dict
+    cfg: AppConfig, plan: TransferPlan, local_by_hash: dict, remote_by_hash: dict,
+    *, scheduler: WorkScheduler | None = None,
 ) -> int:
     """Record what each reconciled session now is, and that both sides held it.
 
@@ -3358,7 +3480,7 @@ def _record_semantic_manifest(
     except (OSError, ValueError):
         LOG.warning("semantic store is unavailable; nothing was recorded")
         return 0
-    recorded = 0
+    records: list[SemanticRecord] = []
     for item in agreed:
         towards_local = transfer_direction(item) == "local"
         # The side that was copied *from* is the one whose bytes both sides now
@@ -3369,19 +3491,16 @@ def _record_semantic_manifest(
         session_id = getattr(descriptor, "branch_key", None)
         if not session_id:
             continue
-        try:
-            store.record(
-                session_id,
-                state=getattr(getattr(descriptor, "state", None), "value", "ACTIVE"),
-                sha256=item.remote_sha256 if towards_local else item.local_sha256,
-                record_count=item.remote_records if towards_local else item.local_records,
-                byte_count=getattr(descriptor, "byte_count", 0),
-                parent_id=getattr(descriptor, "parent_id", None),
-                agreed=True,
-            )
-            recorded += 1
-        except (*JSONL_READ_ERRORS, FailSafeError):
-            LOG.exception("Could not record a semantic manifest entry for one session")
+        records.append(SemanticRecord(
+            session_id,
+            state=getattr(getattr(descriptor, "state", None), "value", "ACTIVE"),
+            sha256=item.remote_sha256 if towards_local else item.local_sha256,
+            record_count=item.remote_records if towards_local else item.local_records,
+            byte_count=getattr(descriptor, "byte_count", 0),
+            parent_id=getattr(descriptor, "parent_id", None),
+            agreed=True,
+        ))
+    recorded = store.record_batch(records, scheduler)
     LOG.info("recorded %d manifest entr(y/ies) for plan %s", recorded, plan.plan_id)
     return recorded
 
@@ -3513,7 +3632,9 @@ def run_sync(
     event_progress: ProgressEventCallback | None = None,
     cancellation: CancellationToken | None = None,
     finish_cancellation: bool = True,
+    save_baseline: bool = True,
     on_commit: Callable[[], None] | None = None,
+    _on_verified: Callable[[MutationJournal, Sequence[AppliedFile]], None] | None = None,
 ) -> None:
     """Apply (or dry-run) the plan in `ctx`.
 
@@ -3560,7 +3681,11 @@ def run_sync(
         journals = JournalStore(ctx.config.paths.temp_dir)
         private_staging = (os.name == "posix" and bool(ctx.config.paths.private_staging_dirs)
                            and bool(ctx.plan.to_local or ctx.plan.to_cloud))
-        roots_id = rollback_roots_id(ctx.local_dir, ctx.cloud_dir) if cancellation is not None or private_staging else None
+        record_applied = _on_verified is not None
+        roots_id = (
+            rollback_roots_id(ctx.local_dir, ctx.cloud_dir)
+            if cancellation is not None or private_staging or record_applied else None
+        )
         journal = journals.begin(
             "sync",
             _plan_hash(ctx.plan, cancellation=cancellation),
@@ -3582,6 +3707,11 @@ def run_sync(
                 cancellation.begin_commit()
             if on_commit is not None:
                 on_commit()
+            if record_applied:
+                # Bind the handoff's settings to these roots *before* any
+                # replacement. A crash without the later receipt must never
+                # authorize a snapshot-only rollback over a subsequent edit.
+                current[0] = replace(current[0], rollback_roots=roots_id)
             current[0] = journals.transition(current[0], JournalState.COMMITTING)
 
         def before_replace() -> None:
@@ -3606,12 +3736,15 @@ def run_sync(
                     progress_events=events,
                     cancellation=cancellation,
                     private_staging_dirs=ctx.config.paths.private_staging_dirs,
+                    record_applied=record_applied,
                 )
                 engine.execute(ctx.plan, dry_run=False)
             if current[0].state == JournalState.BACKED_UP:
                 pre_commit()  # no actions, but the handoff may have later phases
             if cancellation is not None:
                 cancellation.complete_commit(finish=finish_cancellation)
+            if _on_verified is not None:
+                _on_verified(current[0], engine.applied_files)
             current[0] = journals.transition(current[0], JournalState.COMMITTED)
         except RollbackRequested as exc:
             events.recovery_required = True
@@ -3631,7 +3764,7 @@ def run_sync(
             )
             events.recovery_required = failure == JournalState.RECOVERY_REQUIRED
             rolling_back = cancellation is not None and cancellation.finish() == CancellationState.ROLLING_BACK
-            if events.recovery_required and (rolling_back or private_staging):
+            if events.recovery_required and (rolling_back or private_staging or record_applied):
                 current[0] = replace(current[0], rollback_files=tuple(engine.applied_files), rollback_roots=roots_id)
             try:
                 code = getattr(exc, "code", None)
@@ -3647,7 +3780,8 @@ def run_sync(
         # line may turn the run into a failure (CS-513): a rescan that hit a
         # file a cloud client was replacing made a finished sync
         # RECOVERY_REQUIRED, and a prune error tried COMMITTED -> FAILED.
-        _save_sync_manifest(ctx)
+        if save_baseline:
+            _save_sync_manifest(ctx)
         try:
             mgr.prune()
         except Exception:
@@ -3730,7 +3864,7 @@ def _held_from_codex(item) -> bool:
 
 
 #: The steps of a full sync that may fail without failing it, in run order.
-HANDOFF_STEPS = ("projects", "chat_archive", "chat_names", "catalogue")
+HANDOFF_STEPS = ("projects", "chat_archive", "chat_names", "catalogue", "project_files", "visibility")
 
 
 @dataclass(frozen=True, slots=True)
@@ -3810,20 +3944,52 @@ class HandoffResult:
     catalogue_status: RefreshStatus | None = None
     #: Incoming generations not acknowledged because delivery or a step was incomplete.
     deferred: tuple[str, ...] = ()
+    #: A path comparison only. Codex's actual UI and latest projection remain unverified.
+    visibility: SessionVisibility | None = None
+    #: A processed generation may still be unacknowledged.
+    pending_sources: tuple[str, ...] = ()
+    acknowledged: tuple[str, ...] = ()
+    delivery_confirmed: bool | None = None
+    source_snapshots: tuple[SourceSnapshot, ...] = ()
+    unreadable_sources: tuple[str, ...] = ()
+    unannounced_publications: tuple[str, ...] = ()
+
+    @property
+    def assessment(self) -> SyncAssessment:
+        visibility = self.visibility
+        return assess_sync(SyncFacts(
+            pending=self.pending_sources, delivery_confirmed=self.delivery_confirmed,
+            acknowledged=self.acknowledged, deferred=self.deferred,
+            failed_steps=tuple(step for step in self.steps_not_done if step not in {"catalogue", "visibility"}),
+            held_chats=self.chats_held_back,
+            waiting_metadata=self.projects_waiting + self.chat_names_waiting + len(self.project_files_behind)
+                             + len(self.unannounced_publications),
+            held_files=self.files_held_back, chats_not_loaded=self.chats_not_loaded,
+            catalogue_available=(visibility.status is PlacementStatus.AVAILABLE
+                                 and not {"catalogue", "visibility"}.intersection(self.steps_not_done))
+                                if visibility else None,
+            catalogue_issues=(int(visibility.needs_attention) if visibility else 0)
+                             + self.chats_codex_does_not_list + self.chats_codex_will_list
+                             + self.chats_codex_ignores,
+            working_sources=tuple(item.machine for item in self.source_snapshots if item.working),
+            unreadable_sources=self.unreadable_sources,
+        ))
 
     @property
     def catalogue_checked(self) -> bool:
         """Whether the limited file-to-catalogue comparison could run."""
-        return self.catalogue_status not in (None, RefreshStatus.NO_CATALOGUE, RefreshStatus.UNAVAILABLE)
+        return (self.visibility is not None and self.visibility.status is PlacementStatus.AVAILABLE
+                and not {"catalogue", "visibility"}.intersection(self.steps_not_done))
 
     @property
     def needs_attention(self) -> bool:
         """Shared summary for the window and watcher; visibility remains unverified."""
         return bool(
-            not self.catalogue_checked or self.deferred or self.steps_not_done
+            self.assessment.needs_attention or not self.catalogue_checked or self.deferred or self.steps_not_done
             or self.chats_not_loaded or self.chats_held_back or self.files_held_back
             or self.chats_codex_ignores or self.chats_codex_will_list or self.chats_codex_does_not_list
-            or self.project_files_behind
+            or self.project_files_behind or self.projects_waiting or self.chat_names_waiting
+            or (self.visibility is not None and self.visibility.needs_attention)
         )
 
 
@@ -3871,12 +4037,104 @@ def _handoff_owed_marker(cfg: AppConfig, machine: str) -> Path:
     return cfg.paths.temp_dir / "handoff" / f"owed-{machine}"
 
 
-def _remember_handoff_owed(marker: Path) -> None:
+def _publication_marks(cfg: AppConfig, machine: str, *, strict: bool = False) -> dict[str, FileMark]:
+    """Fingerprint the three peer publications that travel with a handoff."""
+    machine = machine_key(machine)
+    marks = {}
+    for kind, root in (("projects", projects_root(cfg)), ("chat_names", chat_names_root(cfg)),
+                       ("project_files", project_files_root(cfg))):
+        path = root / f"{machine}.json"
+        try:
+            before = path.stat()
+            data = path.read_bytes()
+            after = path.stat()
+            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or len(data) != after.st_size:
+                raise OSError("publication changed while reading")
+            marks[kind] = FileMark(len(data), hashlib.sha256(data).hexdigest())
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if strict:
+                raise HandoffError(f"cannot fingerprint {kind}: {exc}") from exc
+    return marks
+
+
+def _delivery_with_publications(cfg: AppConfig, record: HandoffRecord, current: dict[str, FileMark]) -> Delivery:
+    return delivery(record, current, _publication_marks(cfg, record.machine) if record.publications else None)
+
+
+def _remember_handoff_owed(marker: Path, *, required: bool = False) -> None:
     try:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(files_now_utc() + "\n", encoding="utf-8")
-    except OSError:
+        write_json_atomically(marker, files_now_utc())
+    except OSError as exc:
+        if required:
+            raise FailSafeError("Could not record the pending handoff before writing to the mirror") from exc
         LOG.exception("could not note the handoff still owed; the next sync that writes to the cloud makes it")
+
+
+class _DeliveryRetry:
+    """Keep waiting for the peer's files except exact replacements we committed.
+
+    The receiving machine can itself replace a delivered file before a later
+    step fails. Waiting for the old hash then never finishes. Keep only the
+    changed marks in a local, self-checking v1 record. It acknowledges nothing
+    on the shared board. Missing evidence falls back to the original hashes.
+    """
+
+    def __init__(self, cfg: AppConfig, machine: str, pending: Sequence[HandoffRecord]):
+        self.machine = machine
+        self.root = cfg.paths.temp_dir / "handoff" / "received"
+        self.pending = pending
+        self.changed: dict[str, FileMark] = {}
+        self.sources: dict[str, str] = {}
+        if not pending:
+            return
+        try:
+            roots = rollback_roots_id(locate_local_state_dir(cfg), cfg.paths.cloud_root_dir)
+        except (ConfigError, OSError):
+            return  # A read-only preview may have no local root yet.
+        for record in pending:
+            content = (roots, record.handoff_id, record.generation, record.to_json()["files"])
+            self.sources[record.machine] = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+        receipt = read_board(self.root).own(machine)
+        if receipt is None or receipt.accepted != self.sources:
+            return
+        try:
+            operation = str(uuid.UUID(receipt.handoff_id))
+            journal = JournalStore(cfg.paths.temp_dir).load(operation)
+        except (ValueError, FailSafeError):
+            return
+        if (journal.operation_id != operation or journal.machine_id != machine
+                or journal.family not in {"sync", "sessions"} or journal.state is not JournalState.COMMITTED):
+            return
+        self.changed = dict(receipt.files)
+
+    def expected(self) -> Sequence[HandoffRecord]:
+        if not self.changed:
+            return self.pending
+        return [
+            replace(record, files={key: self.changed.get(key, mark) for key, mark in record.files.items()})
+            for record in self.pending
+        ]
+
+    def verified(self, journal: MutationJournal, applied: Sequence[AppliedFile]) -> None:
+        # Called under the operation lock after read-back. The record is
+        # usable only after the following journal transition succeeds.
+        if not self.sources:
+            return
+        wanted = handoff_wanted_keys(self.pending)
+        updates = {}
+        for file in applied:
+            if file.side == "cloud" and file.installed_identity and file.installed_sha256:
+                key = handoff_path_key(file.relative_path)
+                if key in wanted:
+                    updates[key] = FileMark(file.installed_identity[2], file.installed_sha256)
+        if updates:
+            self.changed.update(updates)
+            write_handoff_record(self.root, HandoffRecord(
+                self.machine, STATE_HANDED_OFF, files_now_utc(), handoff_id=journal.operation_id,
+                accepted=self.sources, files=self.changed,
+            ))
 
 
 def handoff_status(config_path: Path, *, check_delivery: bool = False) -> HandoffStatus:
@@ -3892,9 +4150,9 @@ def handoff_status(config_path: Path, *, check_delivery: bool = False) -> Handof
     pending = board.pending(machine)
     deliveries: tuple[Delivery, ...] = ()
     if check_delivery and pending:
-        checked = awaiting_delivery(pending)
-        current = Fingerprinter().files(cfg, wanted=handoff_wanted_keys(checked))
-        deliveries = tuple(delivery(record, current) for record in checked)
+        checked = awaiting_delivery(_DeliveryRetry(cfg, machine, pending).expected())
+        current = Fingerprinter().files(cfg, wanted=handoff_wanted_keys(checked), fresh=True)
+        deliveries = tuple(_delivery_with_publications(cfg, record, current) for record in checked)
     return HandoffStatus(
         machine=machine,
         root=root,
@@ -3927,16 +4185,19 @@ def _wait_for_delivery(
     waiting = awaiting_delivery(pending)
     started = monotonic()
     wanted = handoff_wanted_keys(waiting)
+    remaining = wanted
+    current = {}
     while True:
         if cancellation is not None:
             cancellation.checkpoint()
-        current = fingerprints.files(cfg, wanted=wanted)
-        late = [item for item in (delivery(record, current) for record in waiting) if not item.delivered]
-        if not late:
-            # A cloud client can replace a file while preserving its timestamp
-            # and size. Confirm a candidate delivery using the actual bytes.
+        # A late copy can have the same size and timestamp as the stale
+        # file. Retry its bytes, without rehashing every arrived file on
+        # each poll. A previously arrived file may also have been replaced.
+        current.update(fingerprints.files(cfg, wanted=remaining, fresh=True))
+        late = [item for item in (_delivery_with_publications(cfg, record, current) for record in waiting) if not item.delivered]
+        if not late and remaining != wanted:
             current = fingerprints.files(cfg, wanted=wanted, fresh=True)
-            late = [item for item in (delivery(record, current) for record in waiting) if not item.delivered]
+            late = [item for item in (_delivery_with_publications(cfg, record, current) for record in waiting) if not item.delivered]
         waited = monotonic() - started
         if not late:
             return waited
@@ -3948,6 +4209,12 @@ def _wait_for_delivery(
         )
         if on_wait is not None:
             on_wait(late)
+        remaining = {
+            key for record in waiting for key, mark in record.files.items()
+            if current.get(key) != mark
+        }
+        for key in remaining:
+            current.pop(key, None)
         sleep(min(poll_seconds, wait_seconds - waited))
 
 
@@ -4093,6 +4360,13 @@ def run_handoff(
         board = read_board(root)
         for name, reason in sorted(board.unreadable.items()):
             LOG.warning("handoff file %s is not believed: %s", name, reason)
+        if board.unreadable:
+            own_path = record_path(root, machine)
+            if own_path.name in board.unreadable:
+                raise FailSafeError("This machine's handoff record could not be read; sync stopped before writing.",
+                                    code="HANDOFF_FILE_UNREADABLE", params={"path": str(own_path)})
+            raise FailSafeError("Handoff records could not be read; sync stopped before writing. Inspect the handoff folder.",
+                                code="HANDOFF_BOARD_UNREADABLE", params={"path": str(root)})
         twin = board.case_twin(machine)
         if twin is not None:
             raise ConfigError(
@@ -4100,6 +4374,7 @@ def run_handoff(
                 code="MACHINE_ID_CASE_TWIN", params={"machine": machine, "other": twin},
             )
         pending = board.pending(machine)
+        retry = _DeliveryRetry(cfg, machine, pending)
         fingerprints = Fingerprinter()
         parse_cache = _session_parse_cache(config_path, cfg, locate_local_state_dir(cfg))
         if wait_seconds is None:
@@ -4109,13 +4384,14 @@ def run_handoff(
         if pending:
             try:
                 waited = _wait_for_delivery(
-                    cfg, pending, fingerprints, wait_seconds=wait_seconds, poll_seconds=poll_seconds,
+                    cfg, retry.expected(), fingerprints, wait_seconds=wait_seconds, poll_seconds=poll_seconds,
                     monotonic=monotonic, sleep=sleep, on_wait=on_wait, cancellation=cancellation,
                 )
             except HandoffNotDelivered as exc:
                 if not accept_undelivered:
                     raise
                 delivery_confirmed = False
+                retry = _DeliveryRetry(cfg, machine, ())
                 LOG.warning("loading anyway, as asked: %s", exc)
 
         # Chats first, and read-only: a decision found here stops the run before
@@ -4152,17 +4428,6 @@ def run_handoff(
                 ),
                 collisions=sum(1 for item in unresolved if item.action is TransferAction.BLOCKED_TARGET_COLLISION),
             )
-        # Settings may be committed before the chat transfer. Revalidate the
-        # complete chat plan first so a newly arrived source chat cannot leave
-        # settings written against a plan we already know is stale.
-        fresh, _, _ = _rebuild_transfer_plan(
-            cfg, locate_local_state_dir(cfg), cfg.paths.cloud_root_dir, plan, resolutions_path,
-            parse_cache=parse_cache,
-        )
-        if fresh.plan_id != plan.plan_id:
-            raise SafetyPreconditionError(
-                "Chat source changed during planning; nothing was written. Run sync again.", code="PLAN_CHANGED",
-            )
         plan_path = plans / f"handoff-sessions-plan-{pair}.json"
         save_transfer_plan(plan, plan_path)
 
@@ -4171,28 +4436,67 @@ def run_handoff(
             config_path, enforce_safety=True, conflict_policy=conflict_policy, direction=direction,
             cancellation=cancellation,
         )
+        if ctx.config != with_run_choices(cfg, conflict_policy, direction):
+            raise SafetyPreconditionError("Configuration changed during planning. Run sync again.", code="PLAN_CHANGED")
         # Remember the handoff is owed before the first write to the cloud copy,
         # and forget it only once the record says so: a run that fails after
         # writing -- in the chats, a rescan, the record itself -- would otherwise
         # leave work in the cloud that no handoff announces (CS-504).
         owed = _handoff_owed_marker(cfg, machine)
-        will_write_cloud = bool(ctx.plan.to_cloud) or any(
-            transfer_direction(item) == "mirror" for item in plan.items
+        will_write_cloud = (
+            bool(ctx.plan.to_cloud) or any(item.side == "cloud" for item in ctx.plan.deletions)
+            or any(transfer_direction(item) == "mirror" for item in plan.items)
         )
+
+    def require_same_config() -> None:
+        # A phase loading its own configuration must not silently switch to
+        # another profile that happens to produce the same chat plan.
+        if load_config(config_path) != cfg:
+            raise SafetyPreconditionError("Configuration changed during handoff. Run sync again.", code="PLAN_CHANGED")
+
+    def before_first_write() -> None:
+        # Planning and staging the settings can take long enough for a new
+        # chat, a changed cloud file or a different handoff to arrive.
+        # Check under the sync lock, before the first destination is replaced.
+        fresh, _, _ = _rebuild_transfer_plan(
+            cfg, ctx.local_dir, ctx.cloud_dir, plan, resolutions_path, parse_cache=parse_cache,
+        )
+        if fresh.plan_id != plan.plan_id:
+            raise SafetyPreconditionError(
+                "Chat source changed during planning; nothing was written. Run sync again.", code="PLAN_CHANGED",
+            )
+        if pending and delivery_confirmed:
+            checked = awaiting_delivery(retry.expected())
+            current = fingerprints.files(cfg, wanted=handoff_wanted_keys(checked), fresh=True)
+            late = [item for item in (_delivery_with_publications(cfg, record, current) for record in checked) if not item.delivered]
+            if late:
+                raise HandoffNotDelivered(late)
+        if read_board(root) != board:
+            raise SafetyPreconditionError(
+                "Handoff records changed during planning. Run sync again.", code="PLAN_CHANGED",
+            )
+        require_same_config()
+        if will_write_cloud:
+            _remember_handoff_owed(owed, required=True)
+
     # "File 3 of 10" while each half writes (CS-339).
+    run_direction = direction or cfg.sync.direction
+    allow_local = run_direction != "to_cloud"
+    allow_cloud = run_direction != "to_local"
     run_sync(
         ctx, dry_run=False, origin=origin,
         progress=lambda done, total: report_progress(progress, "sync_settings", done, total),
         event_progress=event_progress, cancellation=cancellation, finish_cancellation=False,
-        on_commit=(lambda: _remember_handoff_owed(owed)) if will_write_cloud else None,
+        on_commit=before_first_write, _on_verified=retry.verified, save_baseline=allow_cloud,
     )
     report_progress(progress, "sync_chats", 0, 0)
+    require_same_config()
     session_actions = apply_session_transfer(
         config_path, plan_path=plan_path, confirm_plan=plan.plan_id, resolutions_path=resolutions_path,
         origin=origin, progress=lambda done, total: report_progress(progress, "sync_chats", done, total),
         phase_progress=progress,
         event_progress=event_progress,
-        parse_cache=parse_cache,
+        parse_cache=parse_cache, _on_verified=retry.verified,
     )
     # Projects, names and the catalogue come after both halves and are each
     # applied by the plan they build. Each is re-done by the next sync, so one
@@ -4200,13 +4504,25 @@ def run_handoff(
     # database -- is logged and reported, and never costs the handoff record
     # of the settings and chats already written.
     skipped: list[str] = []
+    nonblocking: set[str] = set()
+    previously_owed = owed.is_file()
+    if allow_cloud:
+        # A publication can reach the mirror before its handoff record does.
+        _remember_handoff_owed(owed, required=True)
 
     def step(name: str, call: Callable[[], object]):
+        require_same_config()
         try:
             return call()
         except ProjectsNotCarried as exc:
             LOG.warning("projects were not carried: %s", exc)
+            # A profile with no project state and no incoming project list
+            # has no project work to acknowledge.
             skipped.append(name)
+            if isinstance(exc, _NoProjectState) and not any(
+                peer.machine != machine for peer in read_project_board(projects_root(cfg)).publications.values()
+            ):
+                nonblocking.add(name)
         except Exception:
             LOG.exception("full sync: %s was not done; the next sync tries again", name)
             skipped.append(name)
@@ -4215,19 +4531,48 @@ def run_handoff(
     # Projects last: a chat binding may name a chat the transfer just wrote.
     # A merge never needs a person (an ambiguous project is left alone).
     report_progress(progress, "sync_projects", 0, 0)
-    projects = step("projects", lambda: sync_projects(
-        config_path, origin=origin, planned_here=True, parse_cache=parse_cache,
-    ))
+    projects = None
+    projects_published = False
+    if allow_local:
+        projects = step("projects", lambda: sync_projects(
+            config_path, origin=origin, planned_here=True, parse_cache=parse_cache, publish=allow_cloud,
+        ))
+        projects_published = bool(projects and projects.published)
+    elif allow_cloud:
+        def publish_projects_only():
+            project_board = read_project_board(projects_root(cfg))
+            source = locate_local_state_dir(cfg) / ".codex-global-state.json"
+            receipt = _read_project_receipt(cfg, machine, source)
+            published = _publish_projects(
+                projects_root(cfg), project_board, machine,
+                source, None, receipt=receipt,
+            )
+            if receipt is not None:
+                _project_receipt_path(cfg, machine).unlink(missing_ok=True)
+            return published
+        projects_published = bool(step("projects", publish_projects_only))
     # A chat archived or brought back on the other machine arrived as a file
     # move; Codex's catalogue row still names the old path and state until it
     # is pointed at the file (D-035).
     report_progress(progress, "follow_chat_archive", 0, 0)
-    archive = step("chat_archive", lambda: follow_chat_archive(config_path, origin=origin, planned_here=True))
+    archive = step("chat_archive", lambda: follow_chat_archive(
+        config_path, origin=origin, planned_here=True,
+    )) if allow_local else None
     # Names live only in Codex's catalogue, never in the chat file (D-025):
     # set the other machines' names on chats Codex already lists here, and
     # publish this machine's.
     report_progress(progress, "sync_chat_names", 0, 0)
-    names = step("chat_names", lambda: sync_chat_names(config_path, origin=origin, planned_here=True))
+    names = None
+    names_published = False
+    if allow_local:
+        names = step("chat_names", lambda: sync_chat_names(
+            config_path, origin=origin, planned_here=True, publish=allow_cloud,
+        ))
+        names_published = bool(names and names.published)
+    elif allow_cloud:
+        names_published = bool(step("chat_names", lambda: _publish_chat_names(
+            chat_names_root(cfg), machine, locate_local_state_dir(cfg),
+        )))
     # Chat files Codex's catalogue does not list -- written now or by an
     # earlier run -- are invisible until Codex takes them up (D-024). Only
     # counted: asking Codex to rebuild its chat list makes its next start walk
@@ -4240,22 +4585,37 @@ def run_handoff(
     # here hold less than another machine had, and publish this one's. A
     # check that fails says so in the log and never undoes a finished sync.
     report_progress(progress, "check_project_files", 0, 0)
-    try:
-        files_report = check_project_files(config_path, publish=True)
-    except Exception:
-        LOG.exception("project files were not checked")
-        files_report = None
-    to_cloud = len(ctx.plan.to_cloud) + sum(
-        1 for item in plan.items if transfer_direction(item) == "mirror"
-    )
+    files_report = step("project_files", lambda: check_project_files(config_path, publish=allow_cloud))
+    # A catalogue row can still name an earlier page even when no rebuild is
+    # requested. Read the resulting local files and placements after the writes.
+    # This cannot establish what Codex actually opens in its UI.
+    local_dir = locate_local_state_dir(cfg)
+    visibility = step("visibility", lambda: session_visibility(
+        scan_sessions(local_dir, max_line_bytes=cfg.semantic.max_jsonl_line_bytes, parse_cache=parse_cache),
+        read_thread_placements(local_dir),
+    ))
     # A run that wrote nothing to the cloud hands nothing off: a new id would
     # make every other machine wait for a "delivery" of what it already has --
     # unless an earlier run wrote and could not announce it (CS-464).
-    handed_off = to_cloud > 0 or owed.is_file()
+    published_kinds = {
+        kind for kind, published in (
+            ("projects", projects_published), ("chat_names", names_published),
+            ("project_files", bool(files_report and files_report.published)),
+        ) if published
+    }
+    blocking = set(skipped) - nonblocking
+    publication_failed = bool(blocking & {"projects", "chat_names", "project_files"})
+    handed_off = allow_cloud and (
+        will_write_cloud or previously_owed or bool(published_kinds)
+    )
     own_files: dict = {}
+    publications: dict[str, FileMark] = {}
     if handed_off:
         try:
             own_files = fingerprints.files(cfg, strict=True)
+            publications = _publication_marks(cfg, machine, strict=True)
+            if not published_kinds <= publications.keys():
+                raise HandoffError("a published metadata file is missing")
         except HandoffError as exc:
             # A fingerprint missing a file would let another machine count this
             # handoff delivered without it: keep the previous id, and remember
@@ -4266,14 +4626,16 @@ def run_handoff(
     # A run that only sends (`sync.direction = to_cloud`) loaded nothing from
     # anyone: marking their handoffs taken would tell the watcher "you can
     # start Codex" and stop "not loaded here" for work that never came (CS-503).
-    one_way_out = (direction or cfg.sync.direction) == "to_cloud"
+    one_way_out = run_direction == "to_cloud"
     taken = () if one_way_out else tuple(pending)
-    acknowledged = taken if delivery_confirmed and not skipped else ()
+    acknowledged = taken if allow_cloud and delivery_confirmed and not blocking else ()
     deferred = tuple(item.machine for item in pending) if not acknowledged else ()
     try:
-        record = record_handoff(
-            root, machine, files=own_files, taken=acknowledged, new_handoff=handed_off,
-        )
+        if allow_cloud:
+            record = record_handoff(root, machine, files=own_files, taken=acknowledged,
+                                    new_handoff=handed_off, publications=publications)
+        else:
+            record = board.own(machine) or HandoffRecord(machine, STATE_HANDED_OFF, "")
     except HandoffError as exc:
         # Settings and chats are written; the owed mark stays, so the next
         # run announces them once this machine's file reads again (CS-502).
@@ -4282,7 +4644,9 @@ def run_handoff(
             f"The sync finished, but the handoff was not recorded: {exc}",
             code="HANDOFF_FILE_UNREADABLE", params={"path": str(record_path(root, machine))},
         ) from exc
-    if handed_off:
+    if handed_off and not publication_failed:
+        owed.unlink(missing_ok=True)
+    elif allow_cloud and not previously_owed and not will_write_cloud and not published_kinds and not publication_failed:
         owed.unlink(missing_ok=True)
     if parse_cache is not None:
         parse_cache.publish()
@@ -4328,6 +4692,16 @@ def run_handoff(
         chat_names_kept=names.plan.kept if names else 0,
         chat_names_waiting=names.plan.waiting if names else 0,
         steps_not_done=tuple(skipped),
+        visibility=visibility,
+        pending_sources=tuple(item.machine for item in pending),
+        acknowledged=tuple(item.machine for item in acknowledged),
+        delivery_confirmed=delivery_confirmed if pending else None,
+        source_snapshots=board.source_snapshots(machine),
+        unreadable_sources=tuple(sorted(board.unreadable)),
+        unannounced_publications=tuple(name for name, published in (
+            ("projects", projects_published), ("chat_names", names_published),
+            ("project_files", bool(files_report and files_report.published)),
+        ) if published and not handed_off),
         codex_closed=bool(closed and closed.accepted),
         project_files_behind=files_report.warnings if files_report else (),
         chats_not_loaded=left_behind,
@@ -4400,6 +4774,8 @@ class FullSyncPreview:
     #: Other machines' handoffs not fully in the cloud copy yet; a real run
     #: waits for them first.
     waiting_for: tuple[str, ...] = ()
+    source_snapshots: tuple[SourceSnapshot, ...] = ()
+    unreadable_sources: tuple[str, ...] = ()
 
     @property
     def volatile(self) -> bool:
@@ -4429,6 +4805,8 @@ class FullSyncSummary:
     waiting_for: tuple[str, ...]
     volatile: bool
     source_coverage: SourceCoverage | None = None
+    source_snapshots: tuple[SourceSnapshot, ...] = ()
+    unreadable_sources: tuple[str, ...] = ()
 
 
 def summarize_full_sync(preview: FullSyncPreview) -> FullSyncSummary:
@@ -4447,6 +4825,8 @@ def summarize_full_sync(preview: FullSyncPreview) -> FullSyncSummary:
         waiting_for=preview.waiting_for,
         volatile=preview.volatile,
         source_coverage=source_coverage(plan),
+        source_snapshots=preview.source_snapshots,
+        unreadable_sources=preview.unreadable_sources,
     )
 
 
@@ -4486,13 +4866,12 @@ def preview_full_sync(
     except ProjectsNotCarried as exc:
         LOG.warning("projects would not be carried: %s", exc)
         projects = None
-    checked = awaiting_delivery(pending)
-    current = Fingerprinter().files(cfg, wanted=handoff_wanted_keys(checked)) if pending else {}
-    waiting = tuple(
-        item.machine for item in (delivery(record, current) for record in checked)
-        if not item.delivered
-    )
-    return FullSyncPreview(machine, source, files, chats, projects, waiting)
+    checked = awaiting_delivery(_DeliveryRetry(cfg, machine, pending).expected())
+    current = Fingerprinter().files(cfg, wanted=handoff_wanted_keys(checked), fresh=True) if pending else {}
+    deliveries = tuple(_delivery_with_publications(cfg, record, current) for record in checked)
+    waiting = tuple(item.machine for item in deliveries if not item.delivered)
+    return FullSyncPreview(machine, source, files, chats, projects, waiting,
+                           board.source_snapshots(machine, deliveries), tuple(sorted(board.unreadable)))
 
 
 #: How long a sync waits for Codex to be gone after asking it to quit.
@@ -4634,11 +5013,16 @@ def watch_handoff(
             say("notify.failed", reason=type(exc).__name__)
             return False
         else:
-            if result.deferred:
+            if result.unannounced_publications:
+                notify("notify.metadata_unannounced")
+            elif result.deferred:
                 notify("notify.handoff_deferred", machine=", ".join(result.deferred))
             elif result.taken and (
                 result.chats_codex_does_not_list or result.chats_codex_will_list
                 or result.chats_codex_ignores or result.steps_not_done
+                or result.assessment.catalogue is not StageState.VERIFIED
+                or result.assessment.freshness is StageState.PARTIAL
+                or result.projects_waiting or result.chat_names_waiting or result.project_files_behind
             ):
                 notify("notify.loaded_attention", machine=", ".join(result.taken))
             elif result.taken and result.chats_not_loaded:
@@ -4649,6 +5033,8 @@ def watch_handoff(
                 notify(
                     "notify.loaded_held", machine=", ".join(result.taken), count=result.chats_held_back,
                 )
+            elif result.taken and result.assessment.needs_attention:
+                notify("notify.loaded_attention", machine=", ".join(result.taken))
             elif result.taken:
                 notify("notify.loaded", machine=", ".join(result.taken))
             elif closing and result.handed_off:

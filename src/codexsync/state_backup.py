@@ -26,8 +26,8 @@ says.
 ``<name>.zip.partial``, every entry is read back and hashed against the source,
 and only then renamed to its final name. The selected files must still have
 the same identities and metadata before publication. Old copies are pruned
-after that, only by the exact name pattern this module writes, and only this
-machine's.
+after that, only when their name and embedded manifest identify them as
+supported copies from this machine.
 
 *Read-only towards `.codex`.* Nothing here opens a file in the state directory
 for writing, creates one there, or runs SQLite against it: a database is
@@ -50,6 +50,7 @@ import stat
 import time
 from typing import Callable, Iterable
 import zipfile
+import zlib
 
 from .exceptions import ConfigError, FailSafeError, SafetyPreconditionError
 from .fs_links import is_link
@@ -386,19 +387,51 @@ def _verify(path: Path, entries: Iterable[dict]) -> None:
 
 
 def _prune(root: Path, machine: str, keep: int, *, current: str) -> tuple[str, ...]:
-    own = [
-        path for path in root.iterdir()
-        if (parsed := _parse_name(path.name)) is not None and parsed[0] == machine and path.is_file()
-    ]
-    own.sort(key=lambda path: path.name, reverse=True)
+    own = []
+    for path in root.iterdir():
+        parsed = _parse_name(path.name)
+        if parsed is None or parsed[0] != machine:
+            continue
+        identity = _retention_identity(path, machine, parsed[1])
+        if identity is not None:
+            own.append((path, identity))
+    own.sort(key=lambda entry: entry[0].name, reverse=True)
     removed: list[str] = []
-    for stale in own[keep:]:
+    for stale, identity in own[keep:]:
         if stale.name == current:  # pragma: no cover - the newest is never beyond keep >= 1
+            continue
+        try:
+            if _identity(stale.lstat()) != identity:
+                LOG.warning("Keeping copy changed during retention: %s", stale.name)
+                continue
+        except FileNotFoundError:
             continue
         stale.unlink()
         LOG.info("Removed an old copy of the Codex state: %s", stale.name)
         removed.append(stale.name)
     return tuple(removed)
+
+
+def _retention_identity(path: Path, machine: str, created: datetime) -> tuple[int, int, int, int, int] | None:
+    """Only a recognized archive belonging to this machine counts for retention."""
+    try:
+        info = path.lstat()
+        if is_link(path, info) or not stat.S_ISREG(info.st_mode):
+            return None
+        with zipfile.ZipFile(path) as archive:
+            manifest = json.loads(archive.read(ARCHIVE_MANIFEST))
+    except (OSError, EOFError, KeyError, ValueError, RuntimeError, zipfile.BadZipFile, zlib.error):
+        LOG.warning("Keeping copy with an unreadable manifest: %s", path.name)
+        return None
+    if (
+        isinstance(manifest, dict)
+        and manifest.get("format") == FORMAT
+        and manifest.get("machine") == machine
+        and manifest.get("created_at_utc") == created.strftime("%Y-%m-%dT%H:%M:%SZ")
+    ):
+        return _identity(info)
+    LOG.warning("Keeping copy with an unsupported or mismatched manifest: %s", path.name)
+    return None
 
 
 def _sweep_partials(root: Path, machine: str) -> None:

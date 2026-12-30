@@ -20,6 +20,26 @@ def test_remote_only_projects_and_children_expand_on_a_clean_machine():
     assert set(scope.session_hashes) == {session_hash("parent"), session_hash("child")}
 
 
+def test_published_catalogue_can_read_titles_for_explicit_chat_selection(tmp_path):
+    import json
+    from codexsync.project_sync import publication_from_state
+    from codexsync.session_catalog import scan_sessions
+    from codexsync.working_catalog import published_directory
+
+    sid = "11111111-1111-1111-1111-111111111111"
+    path = tmp_path / "sessions" / f"rollout-{sid}.jsonl"
+    path.parent.mkdir()
+    rows = [
+        {"type": "session_meta", "payload": {"id": sid, "cwd": "/work"}},
+        {"type": "event_msg", "payload": {"type": "user_message", "message": "A useful title"}},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    publication = publication_from_state({"local-projects": {}}, "desktop")
+    directory = published_directory(tmp_path, publication, scan_sessions(tmp_path), target="laptop",
+                                    rules=[], max_line_bytes=1024 * 1024, with_titles=True)
+    assert directory.chats[0].title == "A useful title"
+
+
 def test_conflicting_remote_associations_do_not_select_an_arbitrary_project():
     local = ChatDirectory({}, (), "electron-v2")
     projects = {p: ProjectView(p, p, ()) for p in ("p1", "p2")}
