@@ -396,9 +396,10 @@ class FullSyncTests(_Workspace):
         connection.execute(
             "CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INTEGER, cwd TEXT, updated_at INTEGER)"
         )
-        connection.execute(
-            "INSERT INTO threads VALUES ('t1', 'x', 0, ?, 1775000000)", ("\\\\?\\" + str(roots["book"][0]),)
-        )
+        cwd = str(roots["book"][0])
+        if os.name == "nt":
+            cwd = "\\\\?\\" + cwd
+        connection.execute("INSERT INTO threads VALUES ('t1', 'x', 0, ?, 1775000000)", (cwd,))
         connection.commit()
         connection.close()
 

@@ -56,7 +56,7 @@ acceptance run still needs the actual build, OS, SQLite schema, sidecar state,
 first-start behavior and the latest visible turn. See the
 [SQLite import research](sqlite-pr3-review.md) for what has been measured.
 
-The [CS-573–575 research tasks](../../../tasks.ru.md) cover three remaining
+The CS-573–575 research tasks cover three remaining
 checks. Inventory profile and mirror categories using aggregate sizes and
 counts in CS-573. Evaluate archive granularity and delta transfer on synthetic
 inputs in CS-574. Verify manifest hashes, destination preservation, plugin
